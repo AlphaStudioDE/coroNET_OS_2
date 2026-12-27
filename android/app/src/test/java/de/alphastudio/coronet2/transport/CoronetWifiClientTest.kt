@@ -11,6 +11,16 @@ import org.junit.Test
 
 class CoronetWifiClientTest {
     @Test
+    fun emptyIdentifiersDoNotJoinUnrelatedDevices() {
+        val first = CoronetDevice("one", "First")
+        val second = CoronetDevice("two", "Second")
+        assertEquals(false, first.matches(second))
+        assertEquals(false, first.copy(id = "").matches(second.copy(id = "")))
+        assertEquals(true, first.matches(first.copy(name = "Renamed")))
+        assertEquals(true, first.copy(address = "AB:CD").matches(second.copy(address = "ab:cd")))
+    }
+
+    @Test
     fun malformedHostBecomesOfflineSnapshot() {
         val device = CoronetDevice(id = "", name = "Broken host", host = "[", token = "token")
 

@@ -78,13 +78,24 @@ const pages={home:['Home','Live printer overview'],led:['LED','Animations and ou
 const ledCats=['IDLE','PRINT','PAUSE','ERROR','FINISH','OTHER'],sections=['Right','Center','Left','Inside'],sounds=['Print start','Finish','Error','Pause','Idle'],defaultSounds=['start.wav','finish.wav','error.wav','pause.wav','idle.wav'],calibrationColors=['RED','ORANGE','YELLOW','GREEN','CYAN','BLUE','VIOLET','MAGENTA'];
 const temperatureSeries=[['T1','#f2b84b'],['T2','#3e8dff'],['T3','#58d68d'],['T4','#a970ff'],['BED','#f4f8fa'],['CHAMBER','#ff6b6b']],temperatureHistoryMs=7200000,temperatureHistoryMax=14400;
  let session='',state={},settings={},ledCat=0,ledCatalog=[],ledSelectionBusy=false,ledSelectionQueued=null,ledSelectionTimer=0,soundScenario=0,soundLibrary={folder:0,page:0,pageCount:1,folderCount:0,files:[]},calibrationColor=0,calibrationActive=false,online=false,pollTimer=0,noticeTimer=0,activePage='home',ledFrameBusy=false,temperatureHistory=[],temperatureDeviceKey='',temperatureLastRevision=-1,temperatureHiddenMask=0,temperatureLastSave=0,temperatureSaveHandle=0;
+const settingWrites=[];
+let settingsGeneration=0,ledIntent=0;
 function toast(text,error=false){const n=$('#notice');n.textContent=text;n.className='notice show'+(error?' error':'');clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>n.className='notice',3200)}
-async function request(path,options={}){const headers={'X-coroNET-Web-Session':session,...(options.headers||{})};if(options.body)headers['Content-Type']='application/json';const res=await fetch(path,{cache:'no-store',...options,headers});let body={};try{body=await res.json()}catch(_){ }if(!res.ok){const error=new Error(body.error||('HTTP '+res.status));error.status=res.status;throw error}return body}
+async function request(path,options={}){const headers={'X-coroNET-Web-Session':session,...(options.headers||{})};if(options.body)headers['Content-Type']='application/json';const res=await fetch(path,{cache:'no-store',signal:globalThis.AbortSignal?.timeout?.(12000),...options,headers});let body={};try{body=await res.json()}catch(_){ }if(!res.ok){const error=new Error(body.error||('HTTP '+res.status));error.status=res.status;throw error}return body}
 async function refreshLedFrame(){if(activePage!=='led'||!online||ledFrameBusy)return;ledFrameBusy=true;try{const res=await fetch('/api/led/frame',{cache:'no-store',headers:{'X-coroNET-Web-Session':session}});if(!res.ok)throw new Error('HTTP '+res.status);renderLedFrame(new Uint8Array(await res.arrayBuffer()))}catch(_){ }finally{ledFrameBusy=false}}
 function renderLedFrame(bytes){if(bytes.length!==192||bytes[0]!==1||bytes[1]!==1||bytes[2]!==192||bytes[3]!==0||bytes[8]!==42||bytes[9]!==18)return;const canvas=$('#ledLive'),dpr=Math.max(1,devicePixelRatio||1),w=Math.max(1,Math.round(canvas.clientWidth*dpr)),h=Math.max(1,Math.round(canvas.clientHeight*dpr));if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}const ctx=canvas.getContext('2d'),style=getComputedStyle(document.documentElement);ctx.fillStyle=style.getPropertyValue('--bg');ctx.fillRect(0,0,w,h);const margin=14*dpr,row=(start,count,y)=>{const gap=(w-margin*2)/count,r=Math.max(2.2*dpr,gap*.28);for(let i=0;i<count;i++){const p=12+(start+i)*3,red=bytes[p],green=bytes[p+1],blue=bytes[p+2];ctx.beginPath();ctx.fillStyle='rgb('+red+','+green+','+blue+')';ctx.arc(margin+(i+.5)*gap,y,r,0,Math.PI*2);ctx.fill()}};row(0,42,h*.32);ctx.strokeStyle=style.getPropertyValue('--border');ctx.beginPath();ctx.moveTo(margin,h*.52);ctx.lineTo(w-margin,h*.52);ctx.stroke();row(42,18,h*.72)}
 async function connect(){document.body.classList.add('busy');try{const r=await fetch('/api/web/session',{cache:'no-store'});if(!r.ok)throw new Error('session');session=(await r.json()).token||'';if(!session)throw new Error('session');await refreshAll();online=true;setConnection(true)}catch(e){online=false;setConnection(false)}finally{document.body.classList.remove('busy');schedulePoll()}}
 function schedulePoll(){clearTimeout(pollTimer);pollTimer=setTimeout(refreshState,online?2000:4000)}
-async function refreshState(){try{state=await request('/api/state');online=true;setConnection(true);renderState();if(state.settingsRevision&&state.settingsRevision!==settings.settingsRevision){settings=await request('/api/settings');renderSettings()}}catch(e){online=false;setConnection(false);if(e.status===401||e.status===403){session='';setTimeout(connect,800);return}}schedulePoll()}
+async function refreshState(){
+  try{
+    state=await request('/api/state');online=true;setConnection(true);renderState();
+    if(!settingWrites.length&&state.settingsRevision&&state.settingsRevision!==settings.settingsRevision){
+      const generation=settingsGeneration, remote=await request('/api/settings');
+      if(generation===settingsGeneration){settings=remote;renderSettings()}
+    }
+  }catch(e){online=false;setConnection(false);if(e.status===401||e.status===403){session='';setTimeout(connect,800);return}}
+  schedulePoll()
+}
 async function refreshAll(){[state,settings]=await Promise.all([request('/api/state'),request('/api/settings')]);if(settings.ledOtherMode)ledCat=5;renderState();renderSettings()}
 function setConnection(ok){$('#onlineDot').classList.toggle('online',ok);$('#connectionText').textContent=ok?'LOCAL WI-FI':'RECONNECTING';$('#deviceMeta').textContent=ok?(state.wifiIp||'Local Wi-Fi'):'Device unavailable'}
 function temp(v){return v==null?'--':Number(v).toFixed(1)+' C'}
@@ -103,14 +114,60 @@ function slider(parent,label,key,min,max,suffix='%',arrayIndex=null){const wrap=
 function quietDurationText(value){const minutes=Math.max(0,Math.min(1440,Number(value)||0));return minutes===0?'UNLIMITED':String(Math.floor(minutes/60)).padStart(2,'0')+' : '+String(minutes%60).padStart(2,'0')}
 function buildQuietDurationControl(){const host=$('#quietControls'),wrap=document.createElement('div');wrap.className='control';wrap.innerHTML='<div class="control-head"><label>Duration</label></div><button class="action duration-trigger" id="quietDurationOpen"><span id="quietDurationValue">01 : 00</span><span aria-hidden="true">&#x203A;</span></button>';host.appendChild(wrap);wrap.refresh=()=>$('#quietDurationValue').textContent=quietDurationText(settings.quietDurationMinutes);$('#quietDurationOpen').onclick=()=>{let total=Math.max(0,Math.min(1440,Number(settings.quietDurationMinutes)||0));if(total===0)total=60;$('#quietHours').value=Math.floor(total/60);$('#quietMinutes').value=total%60;$('#quietMinutes').disabled=Number($('#quietHours').value)>=24;$('#quietDurationDialog').showModal()};wrap.refresh()}
 function selectButtons(id,key){$$(id+' button').forEach(b=>b.onclick=()=>patch({[key]:Number(b.dataset.value)}))}
-async function patch(data,quiet=false){const previous={...settings};settings={...settings,...data};renderSettings();try{await request('/api/settings',{method:'POST',body:JSON.stringify(data)});if(data.transport===1){if(!quiet)toast('BLE mode saved. Local Wi-Fi control is closing');return true}settings=await request('/api/settings');renderSettings();if(!quiet)toast('Setting saved');return true}catch(e){settings=previous;renderSettings();toast('Could not save: '+e.message,true);return false}}
+function patch(data,quiet=false){
+  const before=settings;
+  ++settingsGeneration;
+  settings={...settings,...data};renderSettings();
+  return new Promise(resolve=>{
+    settingWrites.push({data,quiet,resolve});
+    if(settingWrites.length===1)drainSettings(before)
+  })
+}
+async function drainSettings(confirmed){
+  while(settingWrites.length){
+    const {data,quiet,resolve}=settingWrites[0];
+    let saved=false;
+    try{
+      await request('/api/settings',{method:'POST',body:JSON.stringify(data)});
+      saved=true;
+      confirmed={...confirmed,...data,settingsRevision:0};
+      if(data.transport!==1&&settingWrites.length===1)confirmed=await request('/api/settings');
+      if(!quiet)toast(data.transport===1?'BLE mode saved. Local Wi-Fi control is closing':'Setting saved')
+    }catch(e){
+      toast((saved?'Saved, waiting for refresh: ':'Could not save: ')+e.message,true)
+    }
+    settingWrites.shift();
+    settings=Object.assign({},confirmed,...settingWrites.map(item=>item.data));
+    renderSettings();
+    resolve(saved)
+  }
+}
 function choose(id,value){$$(id+' button').forEach(b=>b.classList.toggle('selected',Number(b.dataset.value)===Number(value)))}
 function renderSettings(){if(!settings)return;const modeCategory=settings.ledOtherMode?5:(ledCat===5?0:ledCat);if(modeCategory!==ledCat){ledCat=modeCategory;ledCatalog=[];if(activePage==='led')loadLedCatalog()}applyTheme();$$('[data-setting]').forEach(e=>e.checked=!!settings[e.dataset.setting]);choose('#insideStyle',settings.insideColorStyle);choose('#ventMode',settings.ventMode);choose('#uiSkin',settings.uiSkin);choose('#colorMode',settings.uiColorMode);choose('#saverMode',settings.screenSaverMode);choose('#quietTarget',settings.quietTarget);choose('#transport',typeof settings.transport==='number'?settings.transport:(settings.transportValue??settings.companionTransport));$$('.control').forEach(e=>e.refresh&&e.refresh());$('#deviceNameInput').value=settings.name||'';$('#pandaHost').value=settings.pandaHost||'';$('#pandaMode').value=settings.pandaMode||0;$('#pandaDryPreset').value=settings.pandaDryPreset||0;$('#clockStyle').value=settings.clockStyle||0;if($('#timeZone').options.length)$('#timeZone').value=settings.timeZone||'';$('#wifiName').textContent=settings.wifiSsid||'Not configured';$('#printerHost').textContent=settings.printerHost?settings.printerHost+':'+settings.printerPort:'Not configured';renderLed();renderDimm();renderCalibration();renderSound()}
 function applyTheme(){const autoLight=matchMedia('(prefers-color-scheme:light)').matches,light=settings.uiColorMode===1||(settings.uiColorMode===2&&autoLight),skin=settings.uiSkin||0,dark=[['#071018','#0d1a24','#132531','#29414f'],['#0b0c0e','#15171a','#202329','#3b4148'],['#07110d','#0e1c17','#173029','#2c5145'],['#050607','#101214','#1a1d20','#33383d']],bright=[['#eff7f8','#ffffff','#ddedef','#aec8cd'],['#f0f1f2','#ffffff','#e4e7e9','#b8c0c5'],['#f1f8f5','#ffffff','#ddefe8','#a8c7bc'],['#fafafa','#ffffff','#eeeeee','#cccccc']],p=(light?bright:dark)[skin]||dark[0],root=document.documentElement.style;root.setProperty('color-scheme',light?'light':'dark');root.setProperty('--bg',p[0]);root.setProperty('--surface',p[1]);root.setProperty('--raised',p[2]);root.setProperty('--border',p[3]);root.setProperty('--text',light?'#142027':'#f4f8fa');root.setProperty('--muted',light?'#607780':'#8faab7');root.setProperty('--accent','hsl('+((settings.accentHueDegrees??190)%360)+' 78% '+(light?'42%':'58%')+')');root.setProperty('--accent-dark','hsl('+((settings.accentHueDegrees??190)%360)+' 72% '+(light?'34%':'28%')+')')}
-function renderLed(){choose('#animationLibrary',settings.ledLegacyAnimations?1:0);choose('#ledCategory',ledCat);const anim=(settings.ledAnimation||[])[ledCat]||0;$('#animation').max=Math.max(0,ledCatalog.length-1);$('#animation').value=Math.min(anim,Number($('#animation').max));$('#animationValue').textContent=String(anim+1)+' / '+Math.max(1,ledCatalog.length);$('#animationName').textContent=ledCatalog[anim]||('Animation '+(anim+1));$('#animationPrev').disabled=!ledCatalog.length;$('#animationNext').disabled=!ledCatalog.length;const remix=(settings.ledColorRemixDegrees||[])[ledCat]||0;$('#remix').value=remix;$('#remixValue').textContent=remix===0?'DEFAULT':((remix>0?'+':'')+remix+' deg')}
+function renderLed(){choose('#animationLibrary',settings.ledLegacyAnimations?1:0);choose('#ledCategory',ledCat);const anim=(ledSelectionQueued?.animations||settings.ledAnimation||[])[ledCat]||0;$('#animation').max=Math.max(0,ledCatalog.length-1);$('#animation').value=Math.min(anim,Number($('#animation').max));$('#animationValue').textContent=String(anim+1)+' / '+Math.max(1,ledCatalog.length);$('#animationName').textContent=ledCatalog[anim]||('Animation '+(anim+1));$('#animationPrev').disabled=!ledCatalog.length;$('#animationNext').disabled=!ledCatalog.length;const remix=(settings.ledColorRemixDegrees||[])[ledCat]||0;$('#remix').value=remix;$('#remixValue').textContent=remix===0?'DEFAULT':((remix>0?'+':'')+remix+' deg')}
 async function previewLedSelection(legacy=!!settings.ledLegacyAnimations,animation=Number($('#animation').value),category=ledCat){try{await request('/api/led/preview',{method:'POST',body:JSON.stringify({category,animation,durationMs:10000,legacy})})}catch(e){toast(e.message,true)}}
-function selectLedAnimation(value){if(!ledCatalog.length)return;const animation=(Number(value)+ledCatalog.length)%ledCatalog.length,a=[...(settings.ledAnimation||[])];a[ledCat]=animation;settings={...settings,ledAnimation:a};renderLed();ledSelectionQueued={category:ledCat,animation};clearTimeout(ledSelectionTimer);ledSelectionTimer=setTimeout(flushLedSelection,70)}
-async function flushLedSelection(){if(ledSelectionBusy||!ledSelectionQueued)return;ledSelectionBusy=true;try{while(ledSelectionQueued){const selected=ledSelectionQueued;ledSelectionQueued=null;await request('/api/settings',{method:'POST',body:JSON.stringify({ledAnimation:[...(settings.ledAnimation||[])]})});await previewLedSelection(!!settings.ledLegacyAnimations,selected.animation,selected.category)}settings=await request('/api/settings');renderSettings()}catch(e){toast('Could not change animation: '+e.message,true);try{settings=await request('/api/settings');renderSettings()}catch(_){ }}finally{ledSelectionBusy=false;if(ledSelectionQueued){clearTimeout(ledSelectionTimer);ledSelectionTimer=setTimeout(flushLedSelection,0)}}}
+function selectLedAnimation(value){
+  if(!ledCatalog.length)return;
+  const animation=(Number(value)+ledCatalog.length)%ledCatalog.length;
+  const animations=[...(ledSelectionQueued?.animations||settings.ledAnimation||[])];
+  animations[ledCat]=animation;
+  ledSelectionQueued={category:ledCat,animation,animations,intent:++ledIntent};
+  renderLed();clearTimeout(ledSelectionTimer);ledSelectionTimer=setTimeout(flushLedSelection,70)
+}
+async function flushLedSelection(){
+  if(ledSelectionBusy||!ledSelectionQueued)return;
+  ledSelectionBusy=true;
+  try{
+    while(ledSelectionQueued){
+      const selected=ledSelectionQueued;
+      ledSelectionQueued=null;
+      const saved=await patch({ledAnimation:selected.animations},true);
+      if(saved&&selected.intent===ledIntent&&selected.category===ledCat)
+        await previewLedSelection(!!settings.ledLegacyAnimations,selected.animation,selected.category)
+    }
+  }finally{ledSelectionBusy=false}
+}
 let ledCatalogRequest=0;
 async function loadLedCatalog(){const category=ledCat,generation=++ledCatalogRequest;try{const result=await request('/api/led/catalog?category='+category);if(category!==ledCat||generation!==ledCatalogRequest)return;ledCatalog=result.animations||[];renderLed()}catch(e){if(category===ledCat&&generation===ledCatalogRequest)toast('Animation catalog unavailable: '+e.message,true)}}
 function buildDimmRows(){const host=$('#dimmControls');host.innerHTML=sections.map((name,i)=>'<div class="dimm-row"><label>'+name+'</label><input id="dimmEnabled'+i+'" type="checkbox" title="Dim '+name+'"><div class="range-wrap"><input id="dimmPercent'+i+'" type="range" min="0" max="100"><span class="value"></span></div></div>').join('');sections.forEach((_,i)=>{$('#dimmEnabled'+i).onchange=e=>{const a=[...(settings.ledDimmEnabled||[])];a[i]=e.target.checked;patch({ledDimmEnabled:a})};$('#dimmPercent'+i).oninput=e=>e.target.nextElementSibling.textContent=e.target.value+'%';$('#dimmPercent'+i).onchange=e=>{const a=[...(settings.ledDimmPercent||[])];a[i]=Number(e.target.value);patch({ledDimmPercent:a})}})}
@@ -126,8 +183,8 @@ renderState=function(){renderStateWithoutMetricColors();const tool=Math.max(0,Ma
 function setup(){
   Object.entries(pages).forEach(([key,[title,subtitle]])=>{$('[data-page="'+key+'"]').onclick=()=>{activePage=key;$$('.page').forEach(p=>p.classList.remove('active'));$$('#nav button').forEach(b=>b.classList.remove('active'));$('#page-'+key).classList.add('active');$('[data-page="'+key+'"]').classList.add('active');$('#pageTitle').textContent=title;$('#pageSubtitle').textContent=subtitle;if(key==='sound')loadSounds(0,0);if(key==='led'){loadLedCatalog();refreshLedFrame()}if(key==='settings'&&!$('#timeZone').options.length)loadTimeZones()}});
   $('#ledCategory').innerHTML=ledCats.map((n,i)=>'<button data-value="'+i+'">'+n+'</button>').join('');
-  $$('#animationLibrary button').forEach(b=>b.onclick=async()=>{const legacy=Number(b.dataset.value)===1;if(await patch({ledLegacyAnimations:legacy},true))previewLedSelection(legacy)});
-  $$('#ledCategory button').forEach(b=>b.onclick=async()=>{ledCat=Number(b.dataset.value);ledCatalog=[];renderLed();await patch({ledOtherMode:ledCat===5},true);await loadLedCatalog();previewLedSelection()});
+  $$('#animationLibrary button').forEach(b=>b.onclick=async()=>{const intent=++ledIntent,legacy=Number(b.dataset.value)===1;if(await patch({ledLegacyAnimations:legacy},true)&&intent===ledIntent)previewLedSelection(legacy)});
+  $$('#ledCategory button').forEach(b=>b.onclick=async()=>{const intent=++ledIntent;ledCat=Number(b.dataset.value);ledCatalog=[];renderLed();if(!await patch({ledOtherMode:ledCat===5},true)||intent!==ledIntent)return;await loadLedCatalog();if(intent===ledIntent)previewLedSelection()});
   sections.forEach((n,i)=>slider($('#brightnessControls'),n+' brightness','ledBrightness',0,100,'%',i));
   buildDimmRows();buildCalibration();
   slider($('#ventControls'),'Target temperature','ventTargetTempC',20,80,' C');slider($('#ventControls'),'Manual fan','manualFanPercent',0,100);slider($('#ventControls'),'Manual flap','manualFlapPercent',0,100);slider($('#ventControls'),'Minimum fan','fanMinPercent',0,100);slider($('#ventControls'),'Maximum fan','fanMaxPercent',0,100);
@@ -138,7 +195,7 @@ function setup(){
   selectButtons('#insideStyle','insideColorStyle');selectButtons('#ventMode','ventMode');selectButtons('#uiSkin','uiSkin');selectButtons('#colorMode','uiColorMode');selectButtons('#saverMode','screenSaverMode');selectButtons('#quietTarget','quietTarget');selectButtons('#transport','transport');
   $$('[data-setting]').forEach(e=>e.onchange=()=>patch({[e.dataset.setting]:e.checked}));
   $('#animation').oninput=e=>{$('#animationValue').textContent=String(Number(e.target.value)+1)+' / '+Math.max(1,ledCatalog.length);$('#animationName').textContent=ledCatalog[Number(e.target.value)]||''};$('#animation').onchange=e=>selectLedAnimation(Number(e.target.value));$('#animationPrev').onclick=()=>selectLedAnimation(Number($('#animation').value)-1);$('#animationNext').onclick=()=>selectLedAnimation(Number($('#animation').value)+1);
-  $('#remix').oninput=e=>$('#remixValue').textContent=Number(e.target.value)===0?'DEFAULT':e.target.value+' deg';$('#remix').onchange=async e=>{const a=[...(settings.ledColorRemixDegrees||[])];a[ledCat]=Number(e.target.value);if(await patch({ledColorRemixDegrees:a},true))await previewLedSelection()};
+  $('#remix').oninput=e=>$('#remixValue').textContent=Number(e.target.value)===0?'DEFAULT':e.target.value+' deg';$('#remix').onchange=async e=>{const intent=++ledIntent,a=[...(settings.ledColorRemixDegrees||[])];a[ledCat]=Number(e.target.value);if(await patch({ledColorRemixDegrees:a},true)&&intent===ledIntent)await previewLedSelection()};
   $('#showCalibration').onclick=showCalibration;$('#stopCalibration').onclick=stopCalibration;
   $('#savePanda').onclick=()=>patch({pandaHost:$('#pandaHost').value,pandaMode:Number($('#pandaMode').value),pandaDryPreset:Number($('#pandaDryPreset').value)});$('#discoverPanda').onclick=()=>request('/api/panda/discover',{method:'POST',body:'{}'}).then(()=>toast('Panda discovery started')).catch(e=>toast(e.message,true));
   $('#clockStyle').onchange=e=>patch({clockStyle:Number(e.target.value)});$('#timeZone').onchange=e=>patch({timeZone:e.target.value});

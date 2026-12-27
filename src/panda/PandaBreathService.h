@@ -43,6 +43,7 @@ private:
     void requestDry(uint8_t targetC, uint8_t hours);
     void sendDesired(bool force = false);
     bool sendSettings(const char* fieldsJson);
+    bool canStart() const;
     bool sendOff();
     bool sendHeat(uint8_t targetC);
     bool sendDry(uint8_t targetC, uint8_t hours);
@@ -65,6 +66,7 @@ private:
     uint8_t desiredTargetC_ = 0;
     uint8_t desiredHours_ = 0;
     bool commandDirty_ = false;
+    bool commandFailed_ = false;
     char configuredHost_[65] = "";
     uint32_t observedSettingsRevision_ = 0;
     PandaBreathMode observedMode_ = PandaBreathMode::Off;
@@ -75,6 +77,8 @@ private:
     uint32_t lastCommandMs_ = 0;
     uint32_t phaseStartedMs_ = 0;
     uint32_t holdStartedMs_ = 0;
+    uint32_t dryingStartedMs_ = 0;
+    bool dryingInitialized_ = false;
     uint32_t observedPrinterEventSequence_ = 0;
     float temperingStartTempC_ = NAN;
     bool automaticSawPrint_ = false;

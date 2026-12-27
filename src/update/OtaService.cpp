@@ -165,6 +165,26 @@ bool parseVersion(const char* text, SemanticVersion& output) {
     return *cursor == '\0';
 }
 
+int comparePrerelease(const char* remote, const char* installed) {
+    // Compare dot-separated identifiers, not the whole suffix ("test.10" follows "test.2").
+    while (*remote && *installed) {
+        const size_t a = strcspn(remote, ".");
+        const size_t b = strcspn(installed, ".");
+        const bool aNumeric = a && strspn(remote, "0123456789") == a;
+        const bool bNumeric = b && strspn(installed, "0123456789") == b;
+        if (aNumeric != bNumeric) return aNumeric ? -1 : 1;
+        if (aNumeric && a != b) return a > b ? 1 : -1;
+        const int cmp = strncmp(remote, installed, a < b ? a : b);
+        if (cmp) return cmp > 0 ? 1 : -1;
+        if (a != b) return a > b ? 1 : -1;
+        remote += a;
+        installed += b;
+        if (*remote) ++remote;
+        if (*installed) ++installed;
+    }
+    return *remote ? 1 : (*installed ? -1 : 0);
+}
+
 int compareVersions(const char* remoteText, const char* installedText) {
     SemanticVersion remote;
     SemanticVersion installed;
@@ -175,8 +195,7 @@ int compareVersions(const char* remoteText, const char* installedText) {
     }
     if (remote.prerelease != installed.prerelease) return remote.prerelease ? -1 : 1;
     if (!remote.prerelease) return 0;
-    const int suffix = strcmp(remote.prereleaseName, installed.prereleaseName);
-    return suffix > 0 ? 1 : (suffix < 0 ? -1 : 0);
+    return comparePrerelease(remote.prereleaseName, installed.prereleaseName);
 }
 
 bool isHexDigest(const char* value) {
@@ -218,8 +237,12 @@ void OtaService::loop() {
     const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
     if (result == ESP_OK) {
         appMarkedValid_ = true;
+        updateState([](SystemState& current) {
+            if (current.otaState == OtaState::Idle) {
+                strlcpy(current.otaStatusText, "Ready", sizeof(current.otaStatusText));
+            }
+        });
         appPendingValidation_ = false;
-        setState(OtaState::Idle, "Ready");
         Serial.println("[ota] running firmware marked valid");
     } else {
         Serial.printf("[ota] app validation failed: %s\n", esp_err_to_name(result));
@@ -240,35 +263,26 @@ bool OtaService::startRequest(Request request) {
         return false;
     }
 
-    portENTER_CRITICAL(&mux_);
-    if (task_) {
-        portEXIT_CRITICAL(&mux_);
-        return false;
-    }
-    pendingRequest_ = request;
+    // Reserve the slot before allocating a task. The worker may run immediately.
+    Request expected = Request::None;
+    if (!pendingRequest_.compare_exchange_strong(expected, request)) return false;
     // Keep the task small enough to avoid consuming the contiguous internal-RAM
     // block needed by mbedTLS. Network/LWIP tasks cannot use an external stack.
     const BaseType_t result = xTaskCreatePinnedToCore(taskEntry, "coronet-ota",
-                                                      kTaskStackBytes, this, 6, &task_, 0);
-    if (result != pdPASS) task_ = nullptr;
-    portEXIT_CRITICAL(&mux_);
-    if (result != pdPASS) setState(OtaState::Failed, "Unable to start update task");
+                                                      kTaskStackBytes, this, 6, nullptr, 0);
+    if (result != pdPASS) {
+        setState(OtaState::Failed, "Unable to start update task");
+        pendingRequest_ = Request::None;
+    }
     return result == pdPASS;
 }
 
 void OtaService::taskEntry(void* context) {
     OtaService* service = static_cast<OtaService*>(context);
-    Request request;
-    portENTER_CRITICAL(&service->mux_);
-    request = service->pendingRequest_;
-    portEXIT_CRITICAL(&service->mux_);
-    service->taskLoop(request);
-    portENTER_CRITICAL(&service->mux_);
-    service->task_ = nullptr;
-    service->pendingRequest_ = Request::None;
-    portEXIT_CRITICAL(&service->mux_);
+    service->taskLoop(service->pendingRequest_.load());
     Serial.printf("[ota] task stack headroom=%uB\n",
                   static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    service->pendingRequest_ = Request::None;
     vTaskDelete(nullptr);
 }
 
@@ -551,7 +565,14 @@ void OtaService::leaveMaintenance() {
 
 bool OtaService::validateImageHeader(Stream& stream, size_t expectedSize) {
     if (expectedSize < kMinimumImageBytes) return false;
-    return stream.peek() == 0xE9;
+    // HTTP headers can arrive before the first byte of the image. Leave it for writeStream.
+    const uint32_t started = millis();
+    int first = stream.peek();
+    while (first < 0 && millis() - started < 5000U) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        first = stream.peek();
+    }
+    return first == 0xE9;
 }
 
 bool OtaService::installFromUrl(const char* url) {
@@ -592,6 +613,7 @@ bool OtaService::installFromUrl(const char* url) {
     WiFiClient* stream = http.getStreamPtr();
     if (!stream || !validateImageHeader(*stream, static_cast<size_t>(length)) ||
         !Update.begin(static_cast<size_t>(length)) || !Update.setMD5(expectedMd5)) {
+        if (Update.isRunning()) Update.abort();
         http.end();
         leaveMaintenance();
         setState(OtaState::Failed, "Firmware image rejected");
@@ -608,12 +630,13 @@ bool OtaService::installFromUrl(const char* url) {
     });
     const size_t written = Update.writeStream(*stream);
     setState(OtaState::Installing, "Verifying installed firmware", 99);
-    const bool ok = written == static_cast<size_t>(length) && Update.end(true) && Update.isFinished();
+    const bool ok = written == static_cast<size_t>(length) && Update.end() && Update.isFinished();
     http.end();
     if (!ok) {
-        leaveMaintenance();
         char message[96];
         snprintf(message, sizeof(message), "Update failed: %s", Update.errorString());
+        if (Update.isRunning()) Update.abort();
+        leaveMaintenance();
         setState(OtaState::Failed, message);
         return false;
     }
@@ -654,8 +677,9 @@ bool OtaService::installFromSd() {
     });
     const size_t written = Update.writeStream(firmware);
     firmware.close();
-    const bool ok = written == size && Update.end(true) && Update.isFinished();
+    const bool ok = written == size && Update.end() && Update.isFinished();
     if (!ok) {
+        if (Update.isRunning()) Update.abort();
         leaveMaintenance();
         setState(OtaState::Failed, Update.errorString());
         return false;
@@ -666,6 +690,8 @@ bool OtaService::installFromSd() {
 }
 
 void OtaService::factoryReset() {
+    Request expected = Request::None;
+    if (!pendingRequest_.compare_exchange_strong(expected, Request::FactoryReset)) return;
     settingsService().resetToDefaults();
     settingsService().flush();
     delay(100);

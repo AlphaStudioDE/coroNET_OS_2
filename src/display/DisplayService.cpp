@@ -132,7 +132,7 @@ void DisplayService::loop() {
         updateState([now](SystemState& system) { system.lastTouchMs = now; });
         leaveScreenSaver(true);
     }
-    updateScreenSaver(now);
+    if (!otaModal) updateScreenSaver(now);
     const uint8_t requestedBrightness = settingsService().settings().displayBrightness;
     if (!screenSaverActive_ && requestedBrightness != appliedBrightness_) {
         applyBrightness(requestedBrightness);
@@ -318,18 +318,20 @@ void DisplayService::updateScreenSaver(uint32_t now) {
         system.lastTouchMs = now;
         if (screenSaverActive_) leaveScreenSaver(true);
     }
+    const AppSettings& settings = settingsService().settings();
     if (screenSaverActive_) {
-        if (printerError || system.lastTouchMs != screenSaverActivityMark_) {
+        if (printerError || system.lastTouchMs != screenSaverActivityMark_ ||
+            settings.screenSaverMode == ScreenSaverMode::Disabled ||
+            (settings.screenSaverMode == ScreenSaverMode::Clock) != screenSaverClock_) {
             leaveScreenSaver(screenSaverClock_);
         }
         return;
     }
     if (printerError) return;
-    const AppSettings& settings = settingsService().settings();
     if (settings.screenSaverMode == ScreenSaverMode::Disabled) return;
     const uint32_t activity = system.lastTouchMs ? system.lastTouchMs : system.bootMs;
     const uint32_t delayMs = static_cast<uint32_t>(settings.screenSaverDelayMinutes) * 60000UL;
-    if (now - activity >= delayMs) enterScreenSaver();
+    if (millis() - activity >= delayMs) enterScreenSaver();
 }
 
 void DisplayService::enterScreenSaver() {
@@ -339,6 +341,14 @@ void DisplayService::enterScreenSaver() {
     const AppSettings& settings = settingsService().settings();
     const bool clockMode = settings.screenSaverMode == ScreenSaverMode::Clock;
     if (!bsp_display_lock(100)) return;
+    // Touch feedback can run between the idle check and acquisition of the LVGL lock.
+    const SystemState current = stateSnapshot();
+    const uint32_t activity = current.lastTouchMs ? current.lastTouchMs : current.bootMs;
+    if (settings.screenSaverMode == ScreenSaverMode::Disabled ||
+        millis() - activity < static_cast<uint32_t>(settings.screenSaverDelayMinutes) * 60000UL) {
+        bsp_display_unlock();
+        return;
+    }
     if (clockMode) clockScreen_.begin(settings.clockStyle);
 
     // Keep the whole wake gesture away from the controls below the saver. The
@@ -354,8 +364,7 @@ void DisplayService::enterScreenSaver() {
     lv_obj_set_style_border_width(screenSaverWakeOverlay_, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(screenSaverWakeOverlay_, 0, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(screenSaverWakeOverlay_, LV_OPA_TRANSP, LV_PART_MAIN);
-    bsp_display_unlock();
-    screenSaverActivityMark_ = stateSnapshot().lastTouchMs;
+    screenSaverActivityMark_ = current.lastTouchMs;
     screenSaverClock_ = clockMode;
     screenSaverActive_ = true;
     lastScreenTransitionMs_ = now;
@@ -364,6 +373,7 @@ void DisplayService::enterScreenSaver() {
         system.screenSaverActive = true;
         system.displaySleeping = displaySleeping;
     });
+    bsp_display_unlock();
     if (screenSaverClock_) {
         applyBrightness(settings.clockBrightness);
         appliedBrightness_ = settings.clockBrightness;

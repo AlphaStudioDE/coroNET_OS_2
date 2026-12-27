@@ -6,6 +6,8 @@
 
 namespace coronet {
 
+constexpr uint32_t kChamberMeasurementStaleMs = 65000;
+
 enum class PrinterState : uint8_t {
     Unknown,
     Idle,

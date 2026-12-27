@@ -23,6 +23,14 @@ constexpr float kHeatOffMarginC = 0.2f;
 constexpr float kPreheatReadyMarginC = 0.5f;
 constexpr uint32_t kWorkerStackBytes = 8192;
 
+bool chamberDataFresh(const SystemState& system, uint32_t now) {
+    return system.printerConnected && system.printerTelemetryValid &&
+           system.lastPrinterUpdateMs != 0U &&
+           now - system.lastPrinterUpdateMs <= kTemperatureStaleMs &&
+           now - system.lastChamberUpdateMs <= kChamberMeasurementStaleMs &&
+           isfinite(system.chamberTempC);
+}
+
 }
 
 PandaBreathService& pandaBreathService() {
@@ -90,8 +98,6 @@ void PandaBreathService::service() {
     }
     if (applyRequested_.exchange(false)) {
         observedSettingsRevision_ = 0;
-        commandDirty_ = true;
-        lastWorkflowMs_ = 0;
     }
     if (observedSettingsRevision_ != settingsService().revision()) configureFromSettings();
 
@@ -100,18 +106,17 @@ void PandaBreathService::service() {
         return;
     }
 
-    const AppSettings& settings = settingsService().settings();
-    if (!settings.pandaEnabled || !configuredHost_[0]) {
+    if (!observedEnabled_ || !configuredHost_[0]) {
         observedPrinterEventSequence_ = system.printerStateEventSequence;
         if (socketConfigured_) disconnect();
         resourcesReleased_.store(true);
         updateState([](SystemState& current) { current.pandaConnected = false; });
         if (static_cast<int32_t>(discoveryStatusUntilMs_ - millis()) <= 0) {
-            if (!settings.pandaEnabled && oneShotComplete_) {
+            if (!observedEnabled_ && oneShotComplete_) {
                 setPhase(PandaWorkflowPhase::Complete, "Panda cycle complete");
             } else {
                 setPhase(PandaWorkflowPhase::Idle,
-                         settings.pandaEnabled ? "Panda address required" : "Panda disabled");
+                         observedEnabled_ ? "Panda address required" : "Panda disabled");
             }
         }
         return;
@@ -134,8 +139,9 @@ void PandaBreathService::service() {
         return;
     }
 
+    if (settingsService().revision() != observedSettingsRevision_) return;
     const uint32_t now = millis();
-    if (now - lastWorkflowMs_ >= kWorkflowIntervalMs) {
+    if ((connected_ && commandDirty_) || now - lastWorkflowMs_ >= kWorkflowIntervalMs) {
         lastWorkflowMs_ = now;
         updateWorkflow(now);
     }
@@ -220,8 +226,7 @@ void PandaBreathService::logStatus() const {
 }
 
 void PandaBreathService::configureFromSettings() {
-    observedSettingsRevision_ = settingsService().revision();
-    const AppSettings settings = settingsService().settings();
+    const AppSettings settings = settingsService().snapshot(&observedSettingsRevision_);
     const bool workflowChanged = observedWorkflowSettings_ &&
         (settings.pandaMode != observedMode_ ||
          (settings.pandaEnabled && !observedEnabled_));
@@ -232,6 +237,10 @@ void PandaBreathService::configureFromSettings() {
         temperingStartTempC_ = NAN;
         oneShotComplete_ = false;
         temperingInitialized_ = false;
+        dryingInitialized_ = false;
+        observedPrinterEventSequence_ = stateSnapshot().printerStateEventSequence;
+        requestOff();
+        commandDirty_ = true;
     }
     observedMode_ = settings.pandaMode;
     observedEnabled_ = settings.pandaEnabled;
@@ -242,7 +251,8 @@ void PandaBreathService::configureFromSettings() {
         disconnect();
         strlcpy(configuredHost_, normalized, sizeof(configuredHost_));
     }
-    commandDirty_ = true;
+    // Re-evaluate the current cycle without restarting a drying timer for unrelated edits.
+    lastWorkflowMs_ = millis() - kWorkflowIntervalMs;
 }
 
 void PandaBreathService::connectIfNeeded() {
@@ -304,6 +314,8 @@ void PandaBreathService::handleMessage(const uint8_t* payload, size_t length) {
 }
 
 void PandaBreathService::updateWorkflow(uint32_t now) {
+    // Keep an expired cycle off while waiting for the transport to accept both STOP writes.
+    if (oneShotComplete_) return;
     const AppSettings& settings = settingsService().settings();
     const SystemState system = stateSnapshot();
     const PrinterState printer = system.printerState;
@@ -313,9 +325,7 @@ void PandaBreathService::updateWorkflow(uint32_t now) {
                                  system.printerEventFrom == PrinterState::Paused) &&
                                 system.printerEventTo == PrinterState::Complete;
     observedPrinterEventSequence_ = system.printerStateEventSequence;
-    if (settings.pandaEnabled) oneShotComplete_ = false;
-
-    if (settings.pandaMode == PandaBreathMode::Off || printerError) {
+    if (!settings.pandaEnabled || settings.pandaMode == PandaBreathMode::Off || printerError) {
         automaticSawPrint_ = false;
         holdStartedMs_ = 0;
         requestOff();
@@ -324,12 +334,22 @@ void PandaBreathService::updateWorkflow(uint32_t now) {
     } else if (settings.pandaMode == PandaBreathMode::FilamentDrying) {
         automaticSawPrint_ = false;
         const DryProfile profile = dryProfile();
+        if (!dryingInitialized_) {
+            dryingStartedMs_ = now;
+            dryingInitialized_ = true;
+        }
+        const uint32_t durationMs = static_cast<uint32_t>(profile.hours) * 3600000UL;
+        if (now - dryingStartedMs_ >= durationMs) {
+            finishOneShotMode(PandaWorkflowPhase::Complete, "Filament drying complete");
+            return;
+        }
         requestDry(profile.temperatureC, profile.hours);
         setPhase(PandaWorkflowPhase::Drying, "Filament drying");
     } else {
         if (settings.pandaMode == PandaBreathMode::Automatic &&
             (printer == PrinterState::Printing || printer == PrinterState::Paused)) {
             automaticSawPrint_ = true;
+            temperingInitialized_ = false;
         }
         float controlTempC = NAN;
         if (!controlTemperature(now, controlTempC)) {
@@ -373,14 +393,15 @@ void PandaBreathService::updateWorkflow(uint32_t now) {
                                       printer == PrinterState::Paused
                                           ? "Print paused: chamber hold"
                                           : "Automatic print hold");
-            } else if ((automaticSawPrint_ || printCompleted) &&
+            } else if (printer == PrinterState::Complete && (automaticSawPrint_ || printCompleted) &&
                        settings.pandaTemperingAfterPrint) {
                 automaticSawPrint_ = false;
                 temperingStartTempC_ = constrain(controlTempC, 0.0f, 80.0f);
                 phaseStartedMs_ = now;
+                temperingInitialized_ = true;
                 requestControlledHeat(temperingTarget(now), controlTempC,
                                       PandaWorkflowPhase::Tempering, "Post-print tempering");
-            } else if (system.pandaPhase == PandaWorkflowPhase::Tempering &&
+            } else if (temperingInitialized_ &&
                        settings.pandaTemperingAfterPrint) {
                 const uint32_t durationMs =
                     static_cast<uint32_t>(settings.pandaTemperingDurationMinutes) * 60000UL;
@@ -398,7 +419,7 @@ void PandaBreathService::updateWorkflow(uint32_t now) {
                                               "Post-print tempering");
                     }
                 }
-            } else if (automaticSawPrint_ || printCompleted) {
+            } else if (automaticSawPrint_ || printCompleted || temperingInitialized_) {
                 automaticSawPrint_ = false;
                 finishOneShotMode(PandaWorkflowPhase::Complete, "Print ended: Panda off");
             } else {
@@ -407,7 +428,7 @@ void PandaBreathService::updateWorkflow(uint32_t now) {
             }
         } else if (settings.pandaMode == PandaBreathMode::Tempering) {
             automaticSawPrint_ = false;
-            if (!temperingInitialized_ || system.pandaPhase != PandaWorkflowPhase::Tempering) {
+            if (!temperingInitialized_) {
                 temperingStartTempC_ = constrain(controlTempC, 0.0f, 80.0f);
                 phaseStartedMs_ = now;
                 temperingInitialized_ = true;
@@ -433,13 +454,10 @@ void PandaBreathService::updateWorkflow(uint32_t now) {
 }
 
 void PandaBreathService::setPhase(PandaWorkflowPhase phase, const char* text) {
-    bool phaseChanged = false;
     updateState([&](SystemState& system) {
-        phaseChanged = system.pandaPhase != phase;
         system.pandaPhase = phase;
         strlcpy(system.pandaStatusText, text ? text : "", sizeof(system.pandaStatusText));
     });
-    if (phaseChanged) phaseStartedMs_ = millis();
 }
 
 void PandaBreathService::requestOff() {
@@ -477,14 +495,34 @@ void PandaBreathService::requestDry(uint8_t targetC, uint8_t hours) {
 void PandaBreathService::sendDesired(bool force) {
     if (!connected_) return;
     const uint32_t now = millis();
-    if (!force && !commandDirty_ && now - lastCommandMs_ < kCommandRefreshMs) return;
+    if (!force && !commandDirty_) {
+        if (commandFailed_) {
+            if (now - lastCommandMs_ < kWorkflowIntervalMs) return;
+        } else if (desiredDrying_ || now - lastCommandMs_ < kCommandRefreshMs) {
+            return;
+        }
+    }
     bool sent = false;
     if (!desiredOn_) sent = sendOff();
-    else if (desiredDrying_) sent = sendDry(desiredTargetC_, desiredHours_);
-    else sent = sendHeat(desiredTargetC_);
-    if (!sent) return;
+    else if (desiredDrying_) {
+        const uint32_t elapsedHours = (now - dryingStartedMs_) / 3600000UL;
+        if (elapsedHours < desiredHours_) {
+            sent = sendDry(desiredTargetC_, desiredHours_ - elapsedHours);
+        }
+    } else sent = sendHeat(desiredTargetC_);
+    if (!sent && desiredOn_) sendOff();
+    if (oneShotComplete_ && !desiredOn_) {
+        if (sent) {
+            AppSettings finished = settingsService().snapshot();
+            finished.pandaEnabled = false;
+            sent = settingsService().replaceIfRevision(finished, observedSettingsRevision_);
+            if (sent) observedEnabled_ = false;
+        }
+        if (!sent) setPhase(PandaWorkflowPhase::Fault, "Panda stop pending");
+    }
+    commandFailed_ = !sent;
     commandDirty_ = false;
-    lastCommandMs_ = now;
+    lastCommandMs_ = millis();
 }
 
 bool PandaBreathService::sendSettings(const char* fieldsJson) {
@@ -498,43 +536,53 @@ bool PandaBreathService::sendSettings(const char* fieldsJson) {
 bool PandaBreathService::sendOff() {
     const bool first = sendSettings("{\"isrunning\":0,\"drying_running\":false,\"target_temp\":0}");
     const bool second = sendSettings("{\"work_on\":false}");
-    updateState([](SystemState& system) { system.pandaHeating = false; });
-    return first || second;
+    if (first && second) updateState([](SystemState& system) { system.pandaHeating = false; });
+    return first && second;
+}
+
+bool PandaBreathService::canStart() const {
+    const SystemState system = stateSnapshot();
+    if (!connected_ || !observedEnabled_ || system.maintenanceMode || system.otaTlsWindowActive ||
+        system.printerState == PrinterState::Error ||
+        settingsService().revision() != observedSettingsRevision_) return false;
+    const uint32_t now = millis();
+    if (desiredDrying_) {
+        return dryingInitialized_ && now - dryingStartedMs_ < desiredHours_ * 3600000UL;
+    }
+    return system.printerStateEventSequence == observedPrinterEventSequence_ &&
+           chamberDataFresh(system, now);
 }
 
 bool PandaBreathService::sendHeat(uint8_t targetC) {
     char message[96] = "";
-    bool ok = sendSettings("{\"isrunning\":0,\"drying_running\":false}");
-    ok = sendSettings("{\"work_mode\":2}") && ok;
+    if (!canStart() || !sendSettings("{\"isrunning\":0,\"drying_running\":false}") ||
+        !sendSettings("{\"work_mode\":2}")) return false;
     snprintf(message, sizeof(message), "{\"set_temp\":%u,\"target_temp\":%u}", targetC, targetC);
-    ok = sendSettings(message) && ok;
-    ok = sendSettings("{\"work_on\":true}") && ok;
+    const bool ok = sendSettings(message) && canStart() && sendSettings("{\"work_on\":true}");
     if (ok) updateState([](SystemState& system) { system.pandaHeating = true; });
     return ok;
 }
 
 bool PandaBreathService::sendDry(uint8_t targetC, uint8_t hours) {
     char message[64] = "";
-    bool ok = sendSettings("{\"work_mode\":3}");
+    if (!canStart() || !sendSettings("{\"work_mode\":3}")) return false;
     snprintf(message, sizeof(message), "{\"custom_temp\":%u}", targetC);
-    ok = sendSettings(message) && ok;
+    if (!sendSettings(message)) return false;
     snprintf(message, sizeof(message), "{\"custom_timer\":%u}", hours);
-    ok = sendSettings(message) && ok;
+    if (!sendSettings(message)) return false;
     snprintf(message, sizeof(message), "{\"filament_temp\":%u}", targetC);
-    ok = sendSettings(message) && ok;
+    if (!sendSettings(message)) return false;
     snprintf(message, sizeof(message), "{\"filament_timer\":%u}", hours);
-    ok = sendSettings(message) && ok;
-    ok = sendSettings("{\"isrunning\":1,\"drying_running\":true}") && ok;
-    ok = sendSettings("{\"work_on\":true}") && ok;
+    const bool ok = sendSettings(message) && canStart() &&
+                    sendSettings("{\"isrunning\":1,\"drying_running\":true}") &&
+                    canStart() && sendSettings("{\"work_on\":true}");
     if (ok) updateState([](SystemState& system) { system.pandaHeating = true; });
     return ok;
 }
 
 bool PandaBreathService::controlTemperature(uint32_t now, float& temperatureC) const {
     const SystemState system = stateSnapshot();
-    if (!system.printerConnected || !system.printerTelemetryValid ||
-        system.lastPrinterUpdateMs == 0U || now - system.lastPrinterUpdateMs > kTemperatureStaleMs ||
-        !isfinite(system.chamberTempC)) {
+    if (!chamberDataFresh(system, now)) {
         temperatureC = NAN;
         return false;
     }
@@ -548,8 +596,9 @@ void PandaBreathService::finishOneShotMode(PandaWorkflowPhase phase, const char*
     holdStartedMs_ = 0;
     temperingStartTempC_ = NAN;
     oneShotComplete_ = true;
-    setPhase(phase, text);
-    settingsService().update([](AppSettings& settings) { settings.pandaEnabled = false; });
+    commandDirty_ = true;
+    if (connected_) setPhase(phase, text);
+    else setPhase(PandaWorkflowPhase::Fault, "Panda stop pending");
 }
 
 PandaBreathService::DryProfile PandaBreathService::dryProfile() const {

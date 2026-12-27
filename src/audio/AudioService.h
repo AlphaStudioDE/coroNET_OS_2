@@ -147,6 +147,7 @@ private:
     volatile bool writing_ = false;
     volatile bool bootAudioActive_ = false;
     volatile uint32_t playbackStartedMs_ = 0;
+    uint32_t observedTouchCount_ = 0;
     volatile bool taskInitDone_ = false;
     volatile bool taskInitOk_ = false;
     bool driverReady_ = false;

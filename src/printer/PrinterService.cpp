@@ -42,8 +42,8 @@ constexpr uint32_t kRealtimeRequestTimeoutMs = 3000;
 constexpr uint32_t kRealtimeStaleMs = 15000;
 constexpr uint32_t kChamberFilterTimeConstantMs = 6000;
 constexpr uint32_t kChamberFilterResetGapMs = 30000;
-// Allow two full HTTP audit intervals without expiring an unchanged WS value.
-constexpr uint32_t kChamberMeasurementStaleMs = 65000;
+static_assert(kChamberMeasurementStaleMs > 2 * kPollRealtimeAuditMs,
+              "Allow two HTTP audits before expiring an unchanged chamber reading");
 
 PrinterService gPrinterService;
 
@@ -288,6 +288,7 @@ void PrinterService::loop() {
     bool otaTlsWindowActive = false;
     bool printerConnected = false;
     PrinterState printerState = PrinterState::Unknown;
+    uint32_t lastSampleMs = 0;
     updateState([&](SystemState& current) {
         current.setupDone = setupDone;
         current.printerConfigured = printerConfigured;
@@ -295,6 +296,7 @@ void PrinterService::loop() {
         otaTlsWindowActive = current.otaTlsWindowActive;
         printerConnected = current.printerConnected;
         printerState = current.printerState;
+        lastSampleMs = current.lastPrinterUpdateMs;
     });
     if (maintenanceMode || otaTlsWindowActive) return;
 
@@ -316,7 +318,10 @@ void PrinterService::loop() {
     const uint32_t now = millis();
     const bool stateNeedsRecovery = printerState == PrinterState::Error ||
                                     printerState == PrinterState::Unknown;
-    const uint32_t interval = realtimeSubscribed_ && realtimeFullTelemetry_
+    // Delta subscriptions can be silent. Poll before the 10 s control timeout.
+    const bool liveStream = realtimeSubscribed_ && realtimeFullTelemetry_ &&
+                            printerConnected && now - lastSampleMs < kPollIdleMs;
+    const uint32_t interval = liveStream
                                   ? (stateNeedsRecovery ? kPollStateRecoveryMs
                                                         : kPollRealtimeAuditMs)
                                   : (printerConnected
@@ -781,7 +786,7 @@ void PrinterService::consumeResults() {
 void PrinterService::applyResult(const PollResult& result) {
     if (!result.ok) {
         if (consecutiveFailures_ < UINT8_MAX) consecutiveFailures_++;
-        if (consecutiveFailures_ >= kFailuresBeforeOffline) {
+        if (result.disconnected || consecutiveFailures_ >= kFailuresBeforeOffline) {
             setOffline(result.message[0] ? result.message : "poll_failed", result.httpCode);
         } else {
             const uint8_t failures = consecutiveFailures_;
@@ -834,7 +839,7 @@ void PrinterService::applyResult(const PollResult& result) {
         }
         if (hasFreshState) system.printerState = nextState;
         system.printerTelemetryValid = true;
-        system.lastPrinterUpdateMs = now;
+        system.lastPrinterUpdateMs = result.sampleMs;
         strlcpy(system.printFilename, result.filename, sizeof(system.printFilename));
         strlcpy(system.materialName, result.material, sizeof(system.materialName));
         strlcpy(system.printerStatusText, printerStateName(system.printerState),
@@ -951,6 +956,7 @@ bool PrinterService::performPoll(const PollRequest& request, PollResult& result)
     }
 
     result.ok = true;
+    result.sampleMs = millis();
     result.printerState = static_cast<uint8_t>(normalizePrinterState(rawState));
     result.stateSequence = ++workerStateSequence_;
     result.printProgress = clampProgress(progress);
@@ -995,9 +1001,11 @@ bool PrinterService::performPoll(const PollRequest& request, PollResult& result)
         }
     }
     JsonArrayConst materials = status["print_task_config"]["filament_type"].as<JsonArrayConst>();
-    const char* material = (!materials.isNull() && tool < materials.size()) ? (materials[tool] | "-") : "-";
+    for (uint8_t index = 0; index < 4; ++index) {
+        strlcpy(workerToolMaterials_[index], materials[index] | "-", sizeof(workerToolMaterials_[index]));
+    }
     strlcpy(result.filename, filename, sizeof(result.filename));
-    strlcpy(result.material, material, sizeof(result.material));
+    strlcpy(result.material, workerToolMaterials_[tool], sizeof(result.material));
     strlcpy(result.message, "ok", sizeof(result.message));
     return true;
 }
@@ -1230,6 +1238,7 @@ void PrinterService::subscribeRealtime(JsonArrayConst objects) {
 void PrinterService::publishRealtimeSnapshot() {
     if (!workerSnapshotValid_ || !realtimeResultQueue_) return;
     workerSnapshot_.ok = true;
+    workerSnapshot_.sampleMs = millis();
     workerSnapshot_.httpCode = 101;
     workerSnapshot_.settingsRevision = workerConfig_.settingsRevision;
     workerSnapshot_.sequence = ++workerResultSequence_;
@@ -1276,13 +1285,13 @@ void PrinterService::applyRealtimeStatus(JsonVariantConst status) {
 
     JsonVariantConst printStats = status["print_stats"];
     if (!printStats.isNull()) {
-        const char* rawState = printStats["state"] | nullptr;
+        const char* rawState = printStats["state"].as<const char*>();
         if (rawState && rawState[0]) {
             workerSnapshot_.printerState = static_cast<uint8_t>(normalizePrinterState(rawState));
             workerSnapshot_.stateSequence = ++workerStateSequence_;
             workerSnapshotValid_ = true;
         }
-        const char* filename = printStats["filename"] | nullptr;
+        const char* filename = printStats["filename"].as<const char*>();
         if (filename) strlcpy(workerSnapshot_.filename, filename, sizeof(workerSnapshot_.filename));
         if (!printStats["print_duration"].isNull()) {
             const float duration = printStats["print_duration"].as<float>();
@@ -1299,14 +1308,16 @@ void PrinterService::applyRealtimeStatus(JsonVariantConst status) {
 
     JsonVariantConst toolhead = status["toolhead"];
     if (!toolhead.isNull()) {
-        const char* extruder = toolhead["extruder"] | nullptr;
+        const char* extruder = toolhead["extruder"].as<const char*>();
         if (extruder) workerSnapshot_.activeTool = toolIndexFromObject(extruder);
     }
 
     JsonVariantConst taskConfig = status["print_task_config"];
-    if (!taskConfig.isNull()) {
+    if (!taskConfig.isUnbound()) {
         JsonArrayConst colors = taskConfig["filament_color_rgba"].as<JsonArrayConst>();
-        if (!colors.isNull()) {
+        if (taskConfig.isNull() || !taskConfig["filament_color_rgba"].isUnbound()) {
+            workerSnapshot_.filamentColorMask = 0;
+            memset(workerSnapshot_.filamentColorsRgb, 0, sizeof(workerSnapshot_.filamentColorsRgb));
             for (uint8_t index = 0; index < 4U && index < colors.size(); ++index) {
                 uint32_t color = 0;
                 if (parseFilamentColor(colors[index] | "", color)) {
@@ -1316,9 +1327,10 @@ void PrinterService::applyRealtimeStatus(JsonVariantConst status) {
             }
         }
         JsonArrayConst materials = taskConfig["filament_type"].as<JsonArrayConst>();
-        if (!materials.isNull()) {
+        if (taskConfig.isNull() || !taskConfig["filament_type"].isUnbound()) {
+            memset(workerToolMaterials_, 0, sizeof(workerToolMaterials_));
             for (uint8_t index = 0; index < 4U && index < materials.size(); ++index) {
-                const char* material = materials[index] | nullptr;
+                const char* material = materials[index].as<const char*>();
                 if (material) strlcpy(workerToolMaterials_[index], material,
                                       sizeof(workerToolMaterials_[index]));
             }
@@ -1330,8 +1342,9 @@ void PrinterService::applyRealtimeStatus(JsonVariantConst status) {
     };
     for (uint8_t index = 0; index < 4; ++index) {
         JsonVariantConst extruderStatus = status[ToolObjects[index]];
-        if (!extruderStatus.isNull() && !extruderStatus["temperature"].isNull()) {
-            workerToolTemperatures_[index] = extruderStatus["temperature"].as<float>();
+        if (!extruderStatus["temperature"].isUnbound() ||
+            (!extruderStatus.isUnbound() && extruderStatus.isNull())) {
+            workerToolTemperatures_[index] = extruderStatus["temperature"] | NAN;
         }
     }
     memcpy(workerSnapshot_.toolTemperaturesC, workerToolTemperatures_,
@@ -1339,13 +1352,14 @@ void PrinterService::applyRealtimeStatus(JsonVariantConst status) {
     const uint8_t tool = workerSnapshot_.activeTool < 4 ? workerSnapshot_.activeTool : 0;
     workerSnapshot_.activeToolTempC = workerToolTemperatures_[tool];
     JsonVariantConst bedStatus = status["heater_bed"];
-    if (!bedStatus.isNull() && !bedStatus["temperature"].isNull()) {
-        workerSnapshot_.bedTempC = bedStatus["temperature"].as<float>();
+    if (!bedStatus["temperature"].isUnbound() || (!bedStatus.isUnbound() && bedStatus.isNull())) {
+        workerSnapshot_.bedTempC = bedStatus["temperature"] | NAN;
     }
     if (workerChamberObject_[0]) {
         JsonVariantConst chamberStatus = status[workerChamberObject_];
         // Missing fields in deltas mean unchanged; an explicit invalid value does not.
-        if (chamberStatus.is<JsonObjectConst>() && !chamberStatus["temperature"].isUnbound()) {
+        if (!chamberStatus["temperature"].isUnbound() ||
+            (!chamberStatus.isUnbound() && chamberStatus.isNull())) {
             workerSnapshot_.chamberTempC = filterChamberTemperature(
                 chamberStatus["temperature"] | NAN);
             workerSnapshot_.chamberSampleMs = workerChamberFilterMs_;
@@ -1354,6 +1368,8 @@ void PrinterService::applyRealtimeStatus(JsonVariantConst status) {
 
     if (workerSnapshot_.filamentColorMask & (1U << tool)) {
         workerSnapshot_.filamentColorRgb = workerSnapshot_.filamentColorsRgb[tool];
+    } else {
+        workerSnapshot_.filamentColorRgb = 0xFFFFFF;
     }
     strlcpy(workerSnapshot_.material,
             workerToolMaterials_[tool][0] ? workerToolMaterials_[tool] : "-",
@@ -1394,6 +1410,7 @@ void PrinterService::handleRealtimeJson(const uint8_t* payload, size_t length) {
         return;
     }
     if (id == 101U) {
+        if (!webSocketSubscribePending_) return;
         webSocketSubscribePending_ = false;
         if (!document["error"].isNull()) {
             realtimeSubscribed_ = false;
@@ -1418,7 +1435,7 @@ void PrinterService::handleRealtimeJson(const uint8_t* payload, size_t length) {
     const char* method = document["method"] | "";
     if (strcmp(method, "notify_status_update") == 0) {
         JsonArrayConst params = document["params"].as<JsonArrayConst>();
-        if (!params.isNull() && params.size() > 0) applyRealtimeStatus(params[0]);
+        if (realtimeSubscribed_ && !params.isNull() && params.size() > 0) applyRealtimeStatus(params[0]);
     } else if (strcmp(method, "notify_klippy_ready") == 0) {
         webSocketKlippyReady_ = true;
         realtimeSubscribed_ = false;
@@ -1427,7 +1444,22 @@ void PrinterService::handleRealtimeJson(const uint8_t* payload, size_t length) {
                strcmp(method, "notify_klippy_disconnected") == 0) {
         webSocketKlippyReady_ = false;
         realtimeSubscribed_ = false;
+        realtimeFullTelemetry_ = false;
         webSocketSubscribePending_ = false;
+        workerSnapshotValid_ = false;
+        workerSnapshot_ = PollResult{};
+        workerSnapshot_.settingsRevision = workerConfig_.settingsRevision;
+        memset(workerToolMaterials_, 0, sizeof(workerToolMaterials_));
+        for (float& temperature : workerToolTemperatures_) temperature = NAN;
+        resetChamberFilter();
+        if (realtimeResultQueue_) {
+            PollResult offline;
+            offline.disconnected = true;
+            offline.settingsRevision = workerConfig_.settingsRevision;
+            offline.sequence = ++workerResultSequence_;
+            strlcpy(offline.message, method, sizeof(offline.message));
+            xQueueOverwrite(realtimeResultQueue_, &offline);
+        }
     }
 }
 
@@ -1647,15 +1679,6 @@ void PrinterService::workerLoop() {
             workerSnapshotValid_ = true;
             memcpy(workerToolTemperatures_, result.toolTemperaturesC,
                    sizeof(workerToolTemperatures_));
-            if (result.activeTool < 4 && result.material[0]) {
-                strlcpy(workerToolMaterials_[result.activeTool], result.material,
-                        sizeof(workerToolMaterials_[result.activeTool]));
-            }
-        } else if (realtimeConnected_ && realtimeSubscribed_ && workerSnapshotValid_) {
-            result = workerSnapshot_;
-            result.settingsRevision = workerConfig_.settingsRevision;
-            result.ok = true;
-            strlcpy(result.message, "websocket_http_audit_deferred", sizeof(result.message));
         }
         queuePollResult(result);
         serviceRealtime();

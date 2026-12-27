@@ -60,7 +60,7 @@ internal fun LedPage(
     val selectedAnimations = settings.ledAnimation
     val animationIndex = selectedAnimations.getOrElse(category) { 0 }
         .coerceIn(0, (animations.size - 1).coerceAtLeast(0))
-    val animationName = animationDisplayName(animations.getOrElse(animationIndex) { "None" })
+    val animationName = animations.getOrElse(animationIndex) { "None" }
 
     LaunchedEffect(settings.ledOtherMode) {
         if (settings.ledOtherMode) {

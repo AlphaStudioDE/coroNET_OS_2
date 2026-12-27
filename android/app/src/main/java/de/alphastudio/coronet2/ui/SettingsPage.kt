@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -82,8 +83,8 @@ internal fun SettingsPage(
 ) {
     var showZones by remember { mutableStateOf(false) }
     var showQuietDuration by remember { mutableStateOf(false) }
-    var quietHours by remember { mutableStateOf(1) }
-    var quietMinutes by remember { mutableStateOf(0) }
+    var quietHours by remember { mutableIntStateOf(1) }
+    var quietMinutes by remember { mutableIntStateOf(0) }
     var pendingOta by remember { mutableStateOf<String?>(null) }
     var deviceName by remember(snapshot.device?.id, snapshot.device?.name) {
         mutableStateOf(snapshot.device?.name.orEmpty())

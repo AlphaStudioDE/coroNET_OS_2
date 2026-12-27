@@ -123,7 +123,9 @@ Featured installations built and photographed by **@wlodeka on Discord** and **B
 
 ## Current Development Status
 
-The current public firmware and Android companion release is **coroNET OS 2 1.0.0**. It fixes ordinary print cancellation being reported as Error and includes the 17 audit corrections from 0.9.9 across audio, chamber telemetry, Panda Breath, display recovery, BLE, OTA and the web/Android interfaces. Both LED renderer libraries, color calibration, audio fades and saved settings are preserved. Automated tests accompany the release; outstanding simultaneous-load, recovery and endurance checks on physical hardware remain open and are not certified by the version number. See the [release notes](docs/UPDATES.md#100) and [audit repair report](docs/audits/2026-10-29/FIXES.md) for details and test limits.
+**coroNET OS 2 1.0.1** fixes stale printer status after a fault and improves ventilation, LED previews, audio alerts, updates and control from the browser and Android. The signed companion app is also version **1.0.1**. See the [release notes](docs/UPDATES.md#101) and [reliability audit](docs/audits/post-1.0.0/README.md) for the automated results and remaining physical tests.
+
+**After a restart**, manual GPIO 46 heating stays off and enabled Panda Breath preheat, tempering and drying cycles do not restart. Automatic and forced hold keep their configured modes. See [restart and cycle behavior](docs/HARDWARE.md#restart-and-cycle-behavior).
 
 | Area | Status |
 | --- | --- |
@@ -146,7 +148,7 @@ The current public firmware and Android companion release is **coroNET OS 2 1.0.
 | PWM fan and servo flap | Working with calibration and fail-safe logic |
 | Panda Breath workflows | Implemented with mDNS discovery and manual host configuration; physical Panda validation pending |
 | DIY chamber-heater control | Implemented as a guarded GPIO46 logic output for an external driver |
-| GitHub OTA, same-version reinstall, SD recovery, and automatic rollback validation | Public 1.0.0 release with core-first validation, Panda suspension acknowledgement, recovery boot protection, Flash Tool package, checksums, and matching Android APK |
+| GitHub OTA, same-version reinstall, SD recovery, and automatic rollback validation | 1.0.1 includes core-first validation, Panda suspension acknowledgement, recovery boot protection, Flash Tool package, checksums, and matching Android APK |
 
 Versioned firmware packages are published under [GitHub Releases](https://github.com/AlphaStudioDE/coroNET_OS_2/releases). The feature set is complete in its intended scope; active development focuses on systematic physical fault finding, recovery validation, and long-duration stability qualification.
 

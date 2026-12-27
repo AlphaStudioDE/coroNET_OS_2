@@ -40,7 +40,7 @@ jobs:
               exit 1
             fi
           else
-            version="1.0.0-dev"
+            version="$(python -c 'import configparser; cfg = configparser.ConfigParser(); cfg.read("platformio.ini"); print(cfg["env:coronet_os2"]["custom_firmware_version"])')"
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
@@ -57,9 +57,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Test runtime, display transfers and web regressions
+      - name: Test runtime, LED renderers, display transfers and web regressions
         run: |
           node tests/runtime-regression.mjs
+          node tests/led-regression.mjs
           node tests/display-transfer-regression.mjs
           node tests/web-regression.mjs
 
@@ -144,6 +145,8 @@ jobs:
           cp android/app/build/outputs/apk/release/app-release.apk dist/coroNET_Companion.apk
           build_tools="$(find "${ANDROID_SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           "${build_tools}/apksigner" verify --verbose --print-certs dist/coroNET_Companion.apk
+          "${build_tools}/aapt" dump badging dist/coroNET_Companion.apk > "${RUNNER_TEMP}/coronet-package.txt"
+          grep '^package: ' "${RUNNER_TEMP}/coronet-package.txt" | grep -F "versionName='${{ steps.version.outputs.version }}'"
           (cd dist && sha256sum coroNET_Companion.apk >> SHA256SUMS.txt)
 
       - name: Upload development firmware

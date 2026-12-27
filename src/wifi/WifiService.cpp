@@ -106,9 +106,10 @@ void WifiService::maintainMdns() {
     }
 
     if (!wifiWasConnected_ || (mdnsIp_ && mdnsIp_ != currentIp)) {
+        if (mdnsRunning_ && xSemaphoreTake(mdnsMutex_, 0) != pdTRUE) return;
         wifiWasConnected_ = true;
         wifiConnectedSinceMs_ = millis();
-        if (mdnsRunning_ && xSemaphoreTake(mdnsMutex_, 0) == pdTRUE) {
+        if (mdnsRunning_) {
             MDNS.end();
             mdnsRunning_ = false;
             mdnsStartedMs_ = 0;

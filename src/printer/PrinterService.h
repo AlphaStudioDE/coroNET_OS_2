@@ -59,7 +59,9 @@ private:
 
     struct PollResult {
         bool ok = false;
+        bool disconnected = false;
         int httpCode = 0;
+        uint32_t sampleMs = 0;
         uint32_t settingsRevision = 0;
         uint8_t printerState = 0;
         uint8_t printProgress = 0;

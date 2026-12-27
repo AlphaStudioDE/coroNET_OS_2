@@ -107,6 +107,7 @@ private:
     bool previewActive_ = false;
     bool previewLegacy_ = false;
     bool colorCalibrationActive_ = false;
+    uint32_t calibrationActivityMs_ = 0;
     bool frameMirror_ = false;
     int16_t frameColorRemixDegrees_[enumCount(LedCategory{})] = {};
     LedCategory previewCategory_ = LedCategory::Idle;

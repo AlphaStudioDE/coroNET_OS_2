@@ -6,6 +6,9 @@ import sys
 
 ESP_IMAGE_MAGIC = 0xE9
 ESP_FLASH_MODE_DIO = 0x02
+ESP32S3_CHIP_ID = 0x0009
+ESP_APP_DESC_MAGIC = 0xABCD5432
+APP_DESC_OFFSET = 24 + 8  # ESP image header and first segment header
 MIN_FIRMWARE_SIZE = 2_000_000
 MAX_FIRMWARE_SIZE = 0x600000
 FLASH_SIZE = 0x1000000
@@ -25,16 +28,23 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def validate_image(path: Path, *, minimum: int, maximum: int) -> bytes:
+def validate_image(path: Path, *, minimum: int, maximum: int, application: bool = True) -> bytes:
     if not path.is_file():
         fail(f"missing {path}")
     data = path.read_bytes()
     if not minimum <= len(data) <= maximum:
         fail(f"{path.name} has unexpected size {len(data)} bytes")
-    if len(data) < 4 or data[0] != ESP_IMAGE_MAGIC:
-        fail(f"{path.name} is not an ESP application image")
+    if len(data) < APP_DESC_OFFSET + 4 or data[0] != ESP_IMAGE_MAGIC:
+        fail(f"{path.name} is not an ESP image")
     if data[2] != ESP_FLASH_MODE_DIO:
         fail(f"{path.name} uses flash mode 0x{data[2]:02x}, expected DIO")
+    if struct.unpack_from("<H", data, 12)[0] != ESP32S3_CHIP_ID:
+        fail(f"{path.name} is not for ESP32-S3")
+    # A merged factory image also starts with 0xE9 and contains the correct version string.
+    is_app = struct.unpack_from("<I", data, APP_DESC_OFFSET)[0] == ESP_APP_DESC_MAGIC
+    if application != is_app:
+        expected = "standalone OTA/SD application" if application else "bootloader"
+        fail(f"{path.name} is not a {expected} image")
     return data
 
 
@@ -81,13 +91,14 @@ def main() -> None:
         minimum=MIN_FIRMWARE_SIZE,
         maximum=MAX_FIRMWARE_SIZE,
     )
-    validate_image(build_dir / "bootloader.bin", minimum=8_000, maximum=64_000)
+    validate_image(build_dir / "bootloader.bin", minimum=8_000, maximum=64_000, application=False)
 
     validate_partitions(build_dir / "partitions.bin")
     if not (build_dir / "src" / "main.cpp.o").is_file():
         fail("application source objects are missing; refusing a helper/dummy build")
-    if args.version.encode("ascii") not in firmware:
-        fail(f"firmware does not contain expected version {args.version}")
+    marker = b"Version: " + args.version.encode("ascii") + b"\0"
+    if marker not in firmware:
+        fail(f"firmware does not report exact boot version {args.version}")
 
     print(
         "release artifacts OK: "

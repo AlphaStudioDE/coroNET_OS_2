@@ -19,7 +19,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         showBluetoothPermissionWarning = grants.any { (permission, granted) ->
-            !granted && permission != Manifest.permission.POST_NOTIFICATIONS
+            !granted && (Build.VERSION.SDK_INT < 33 || permission != Manifest.permission.POST_NOTIFICATIONS)
         }
         if (!showBluetoothPermissionWarning) coronetModel?.reconnectSelected()
     }

@@ -12,7 +12,11 @@ data class CoronetDevice(
     val address: String = "",
     val host: String = "",
     val token: String = "",
-)
+) {
+    fun matches(other: CoronetDevice): Boolean =
+        (id.isNotBlank() && id == other.id) ||
+            (address.isNotBlank() && address.equals(other.address, ignoreCase = true))
+}
 
 data class PairingChallenge(
     val deviceId: String,

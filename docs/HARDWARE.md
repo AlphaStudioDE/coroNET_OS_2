@@ -57,6 +57,15 @@ largest blocks independently for internal RAM, DMA-capable RAM, and PSRAM.
 
 Panda Breath does not require an additional GPIO connection. Use `DISCOVER` on the VENT page to resolve `PandaBreath.local` through mDNS. If the device uses a custom hostname or mDNS is unavailable, enter its hostname or IPv4 address in the Android companion app. A failed discovery does not erase a previously saved address.
 
+### Restart and cycle behavior
+
+- GPIO 46 starts with the manual HIGH request cleared, even if it was set before the reset.
+- Enabled preheat/hold, tempering and filament drying sessions return to OFF on reboot. The integration can reconnect to request OFF. Automatic and forced hold keep their configured modes.
+- Automatic post-print tempering starts on a completed print, not on cancellation. Controlled heating requires fresh printer and chamber data.
+- The drying deadline runs on coroNET. On reconnect the remote timer receives only the remaining whole hours, rounded up. At cycle end coroNET requests STOP and retries incomplete writes before disabling the integration. A successful write is not a heater acknowledgement, and a disconnected device cannot receive STOP.
+
+See the [hardware test plan](audits/post-1.0.0/README.md) for the remaining bench checks.
+
 ## Chitu Systems U1 Top Cover And Enclosure
 
 The [Chitu Systems Snapmaker U1 Top Cover & Enclosure](https://www.chitusystems.com/collections/chitu-systems-new-arrivals/products/snapmaker-u1-top-cover-enclosure?variant=48364859654380) is the first third-party enclosure with a dedicated coroNET 2 integration path. Its side ventilation opening is positioned for a coroNET-controlled fan and servo iris/flap. A separate rear pass-through provides a non-destructive route for a chamber-heater cable.

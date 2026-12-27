@@ -611,6 +611,7 @@ void LedService::loop() {
 bool LedService::requestPreview(LedCategory category, uint8_t animation,
                                 uint32_t durationMs, bool legacy) {
     if (!started_ || category >= LedCategory::Count) return false;
+    stopColorCalibration();
     if (durationMs < 1000U) durationMs = 1000U;
     if (durationMs > 30000U) durationMs = 30000U;
     const uint32_t now = millis();
@@ -637,6 +638,7 @@ bool LedService::startColorCalibration(LedCalibrationColor color) {
     portENTER_CRITICAL(&frameMux_);
     colorCalibrationColor_ = color;
     colorCalibrationActive_ = true;
+    calibrationActivityMs_ = millis();
     portEXIT_CRITICAL(&frameMux_);
     return true;
 }
@@ -645,6 +647,7 @@ void LedService::setColorCalibrationColor(LedCalibrationColor color) {
     if (color >= LedCalibrationColor::Count) return;
     portENTER_CRITICAL(&frameMux_);
     colorCalibrationColor_ = color;
+    calibrationActivityMs_ = millis();
     portEXIT_CRITICAL(&frameMux_);
 }
 
@@ -691,11 +694,14 @@ void LedService::logStatus() {
     portENTER_CRITICAL(&previewMux_);
     const bool previewActive = previewActive_;
     portEXIT_CRITICAL(&previewMux_);
+    portENTER_CRITICAL(&frameMux_);
+    const bool calibrationActive = colorCalibrationActive_;
+    portEXIT_CRITICAL(&frameMux_);
     const SystemState system = stateSnapshot();
     Serial.printf("[led] up=%lums ready=%u boot=%u preview=%u calibration=%u mirror=%u shows=%lu unchanged=%lu frames=%lu dropped=%lu frameUs=%lu/%lu/%lu renderMax=%luus txGapUs=%lu/%lu txMax=%luus stackHeadroom=%uB\n",
                   static_cast<unsigned long>(millis()),
                   started_ ? 1U : 0U, bootActive_ ? 1U : 0U, previewActive ? 1U : 0U,
-                  colorCalibrationActive_ ? 1U : 0U,
+                  calibrationActive ? 1U : 0U,
                   settingsService().settings().mirrorLedLayout ? 1U : 0U,
                   static_cast<unsigned long>(shows_), static_cast<unsigned long>(skippedShows_),
                   static_cast<unsigned long>(system.ledFrameCount),
@@ -957,16 +963,19 @@ void LedService::render(uint32_t now) {
 }
 
 bool LedService::renderColorCalibration(uint32_t now) {
-    (void)now;
+    // A disconnected remote client cannot send the stop command.
+    constexpr int32_t timeoutMs = 5 * 60 * 1000;
     bool active = false;
     LedCalibrationColor selected = LedCalibrationColor::Red;
     portENTER_CRITICAL(&frameMux_);
+    if (colorCalibrationActive_ && static_cast<int32_t>(now - calibrationActivityMs_) >= timeoutMs) {
+        colorCalibrationActive_ = false;
+    }
     active = colorCalibrationActive_;
     selected = colorCalibrationColor_;
     portEXIT_CRITICAL(&frameMux_);
     if (!active) return false;
 
-    const uint8_t index = static_cast<uint8_t>(selected);
     RgbwColor color = ledCalibrationReferenceColor(selected);
     // Match the 80% RGB headroom used by ordinary animations at full section
     // brightness, while keeping the diagnostic independent of user dimming.
@@ -8248,16 +8257,15 @@ bool LedService::smoothAndEncode(const AppSettings& settings, bool immediate,
     const bool forceInsideWhite = !bootActive_ &&
         settings.insideColorStyle == InsideColorStyle::White;
     const bool forceOutputRefresh = encodedMirror_ != frameMirror_;
-    portENTER_CRITICAL(&frameMux_);
     for (uint16_t i = 0; i < hw::LedCount; ++i) {
         // Match the proven coroNET 1 boundary: convert every target to its
         // physical RGBW/gamma representation before channel smoothing.
         // Keep the LCD preview as the uncalibrated visual target. Physical
         // calibration may deliberately send another RGB mix so that the strip
         // and diffuser reproduce that target to the viewer.
-        previewFrame_[i] = perceptualOutput(targetFrame_[i]);
         const RgbwColor target = perceptualOutput(
             applyUserColorCalibration(targetFrame_[i], settings));
+        targetFrame_[i] = perceptualOutput(targetFrame_[i]);
         const bool insideWhite = forceInsideWhite && i >= hw::InsideStart;
         const uint8_t targetHigh = max(target.r, max(target.g, target.b));
         const uint8_t targetLow = min(target.r, min(target.g, target.b));
@@ -8302,6 +8310,9 @@ bool LedService::smoothAndEncode(const AppSettings& settings, bool immediate,
             dirty = true;
         }
     }
+    // The render task owns target/current. Only the completed preview is shared.
+    portENTER_CRITICAL(&frameMux_);
+    memcpy(previewFrame_, targetFrame_, sizeof(RgbwColor) * hw::LedCount);
     portEXIT_CRITICAL(&frameMux_);
     if (!dirty && !forceOutputRefresh) {
         ++skippedShows_;

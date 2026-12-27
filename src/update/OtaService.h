@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -20,7 +21,7 @@ public:
     void logStatus() const;
 
 private:
-    enum class Request : uint8_t { None, Check, Install, Reinstall, SdRecovery };
+    enum class Request : uint8_t { None, Check, Install, Reinstall, SdRecovery, FactoryReset };
     static void taskEntry(void* context);
     void taskLoop(Request request);
     bool startRequest(Request request);
@@ -34,9 +35,7 @@ private:
     bool validateImageHeader(Stream& stream, size_t expectedSize);
     void setState(OtaState stateValue, const char* message, uint8_t progress = 0);
 
-    TaskHandle_t task_ = nullptr;
-    portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
-    Request pendingRequest_ = Request::None;
+    std::atomic<Request> pendingRequest_{Request::None};
     char downloadUrl_[320] = "";
     char checksumUrl_[320] = "";
     size_t expectedImageSize_ = 0;
@@ -44,7 +43,7 @@ private:
     uint32_t stableSinceMs_ = 0;
     uint32_t lastValidationAttemptMs_ = 0;
     bool appMarkedValid_ = false;
-    bool appPendingValidation_ = false;
+    std::atomic<bool> appPendingValidation_{false};
     bool audioWasReady_ = false;
 };
 

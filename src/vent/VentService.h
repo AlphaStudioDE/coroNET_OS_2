@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <mutex>
 #include <driver/mcpwm_prelude.h>
 
 namespace coronet {
@@ -13,6 +14,7 @@ public:
     void logStatus() const;
 
 private:
+    std::mutex controlMutex_;
     static constexpr uint32_t ControlIntervalMs = 200;
     static constexpr uint32_t SensorStaleMs = 10000;
     static constexpr uint32_t FanResolutionHz = 10000000;
@@ -46,6 +48,7 @@ private:
     bool printingSeen_ = false;
     uint8_t appliedFanPercent_ = 0;
     uint8_t appliedFlapPercent_ = 0;
+    uint8_t confirmedFlapPercent_ = 0;
     uint16_t lastServoPulseUs_ = UINT16_MAX;
     uint16_t lastFanTicks_ = UINT16_MAX;
     uint32_t lastControlMs_ = 0;

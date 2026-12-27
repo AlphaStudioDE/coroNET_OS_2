@@ -2,6 +2,13 @@
 
 This roadmap describes direction, not a promise of release dates. Features move to complete only after they build successfully and are validated on the target hardware. Release `0.5.0` closed the planned visual and interaction refinement pass across the complete firmware, Android companion, and browser panel. Release `0.6.0` completed the detailed coroNET OS 1 parity and reliability audit. Releases `0.6.1` through `0.6.9` completed the physical-validation correction line with a hardened OTA-to-runtime handoff, supervised BLE startup, restored Wi-Fi/BLE coexistence defaults, direct portal discovery, safe browser-state serialization, persistent boot-crash evidence, an ordered startup-memory handoff before the first HTTP request, core OTA validation before independent network clients, and protected stack headroom for Moonraker failure and recovery handling. Release `0.7.0` began the dedicated stability-test phase for the reference unit and external testers; `0.7.1` applies the first tester-led correction by restoring coroNET OS 1's durable `OTHER` selection and keeping Color Remix previews aligned across all interfaces. Development remains focused on endurance, recovery, reproducible defect correction, and formal 1.0 qualification.
 
+## 1.0.1 Reliability Update
+
+- [x] Correct live printer deltas, fallback polling and expired temperature handling.
+- [x] Improve PWM retries, one-shot heater shutdown, LED previews, audio and wake behavior.
+- [x] Coordinate browser and Android changes, align the offline catalog and exercise update failures.
+- [ ] Complete the [physical checks](docs/audits/post-1.0.0/README.md#physical-release-gates) for recovery, radio coexistence, heater behavior and sustained load.
+
 ## 1.0.0 Cancellation Correction
 
 - [x] Map cancelled/canceled jobs to Idle without masking actual error/timeout states.
@@ -18,7 +25,7 @@ This roadmap describes direction, not a promise of release dates. Features move 
 - [ ] Measure the new optional Panda worker stack margin and runtime free/largest DMA.
 - [ ] Complete real BLE fault/reconnect and OTA interruption/recovery qualification.
 
-The latest release is **1.0.0**. The milestone history above describes earlier
+The latest release is **1.0.1**. The milestone history above describes earlier
 releases; successful code/build tests do not mark these physical checks complete.
 
 ## Foundation
@@ -184,7 +191,7 @@ coroNET 2 is being prepared for a documented integration with the [Chitu Systems
 - [ ] triage and correct every reproducible defect reported by the reference unit and external testers
 - [ ] complete Panda Breath hardware validation and remaining accessibility, localization, and touch-calibration review
 
-### 1.0.0 - Production Qualification Milestone
+### Production Qualification Milestone
 
 - [ ] complete long-duration memory, WiFi, BLE, display, audio, LED, and control soak tests with zero LED deadline misses, zero I2S write failures, and zero unresolved partial audio writes
 - [ ] complete repeated disconnect, restart, update, brownout, and power-failure recovery tests
@@ -192,5 +199,5 @@ coroNET 2 is being prepared for a documented integration with the [Chitu Systems
 - [x] complete build photography and wiring diagrams
 - [x] document the BOM and reference hardware
 - [x] provide release binaries and reproducible build notes
-- [ ] publish coroNET OS 2 `1.0.0` only after the stability gate passes
+- [ ] record results of the physical stability checks separately from release versioning
 - [ ] prepare Snapmaker contest submission material

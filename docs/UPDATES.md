@@ -1,5 +1,30 @@
 # Development Updates
 
+## 1.0.1
+
+### Printer status and controls
+- Fixes a WebSocket parsing issue that could leave coroNET showing Error after a new job started. Filenames, active tools, materials and filament colors now follow live updates more reliably.
+- Stops treating failed HTTP polls as fresh telemetry. Missing readings in a partial update keep the last value; an invalid reading clears it. Fan and flap controls apply small final steps and retry failed PWM writes.
+- A long startup sound no longer delays setup. Waking the display on a printer fault no longer silences the alert. Remote screen saver changes take effect without an extra touch.
+
+### Heating and drying
+- **After a restart**, the manual GPIO 46 HIGH request is cleared. Enabled Panda Breath preheat, tempering and drying cycles return to OFF instead of restarting their timers. Automatic and forced hold retain their settings.
+- Automatic post-print tempering starts after successful completion, not cancellation. Controlled heating rechecks the chamber reading before activation. Incomplete command sequences trigger a stop request.
+- Drying retains its deadline across unrelated settings changes. A reconnect uses the remaining time rounded up to whole hours. At cycle end, incomplete STOP writes are retried. A disconnected heater cannot receive STOP; a successful network write does not confirm the physical heater state.
+
+### LED, browser and Android
+- Reduces time spent locking the LED preview. Selecting a preview exits color calibration, and abandoned calibration expires after five minutes. Both NEW and LEGACY keep the same 336 choices.
+- Improves rapid animation selection and settings updates in the web panel. The Android companion uses the firmware's catalog labels offline, orders commands and discards late results when switching devices. Cancelling a pairing attempt no longer discards the saved device.
+
+### Installation and validation
+- On a configured coroNET OS 2 device, wait for the printer to be idle and turn off heating. Open **SET > Firmware update > CHECK**, confirm **1.0.1**, then select **INSTALL**. Keep power connected and check **Installed 1.0.1** after restart. No factory reset or printer firmware change is required.
+- Reload the embedded web panel. Install the signed [Android companion 1.0.1](https://github.com/AlphaStudioDE/coroNET_OS_2/releases/download/v1.0.1/coroNET_Companion.apk) over the existing release to get the mobile fixes.
+- For SD recovery, use only `coronet_os2.bin` renamed to `firmware.bin`. The separate `coroNET_OS_2_1.0.1_Flash_Tool.zip` is for USB installation or recovery. Download checksums are listed in `SHA256SUMS.txt`.
+- Update handling now tolerates a delayed first byte, rejects incomplete writes and prevents competing update/reset requests. Automated coverage includes 31 runtime groups, 6 display-transfer checks, 5 web scenarios, 55,698 rendered LED frames and 20 Android unit tests.
+- Physical endurance, heater behavior, BLE recovery and interrupted updates still require [bench validation](https://github.com/AlphaStudioDE/coroNET_OS_2/tree/v1.0.1/docs/audits/post-1.0.0). These checks were not performed on a live printer in this release pass.
+
+**Full changelog:** https://github.com/AlphaStudioDE/coroNET_OS_2/compare/v1.0.0...v1.0.1
+
 ## 1.0.0
 
 ### Printer Cancellation Status

@@ -411,8 +411,8 @@ void setup() {
 
     Serial.println();
     Serial.println(coronet::config::FirmwareName);
-    Serial.print("Version: ");
-    Serial.println(coronet::config::FirmwareVersion);
+    // Keep the entire version line in the image for release validation.
+    Serial.println("Version: " CORONET_FIRMWARE_VERSION);
 
     coronet::memoryService().begin();
     coronet::bootDiagnostics().begin();

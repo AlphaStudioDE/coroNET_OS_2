@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate firmware LED catalogs against render cases and documentation."""
+"""Validate LED catalogs against render cases, Android fallback and documentation."""
 
 from __future__ import annotations
 
@@ -68,6 +68,19 @@ def parse_documented_names(document: str, category: str) -> list[str]:
     ]
 
 
+def parse_android_fallback() -> list[list[str]]:
+    source = (ROOT / "android/app/src/main/java/de/alphastudio/coronet2/ui/UiCatalog.kt").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"fallbackLedAnimationCatalog = listOf\((.*?)\n\)", source, re.DOTALL)
+    if not match:
+        raise AssertionError("Missing Android LED fallback catalog")
+    groups = re.findall(r"listOf\((.*?)\)", match.group(1), re.DOTALL)
+    if len(groups) != len(CATEGORIES):
+        raise AssertionError(f"Android fallback: expected {len(CATEGORIES)} categories, got {len(groups)}")
+    return [re.findall(r'"([^"]+)"', group) for group in groups]
+
+
 def main() -> None:
     catalog_source = (ROOT / "src/led/LedAnimations.cpp").read_text(encoding="utf-8")
     header = (ROOT / "src/led/LedAnimations.h").read_text(encoding="utf-8")
@@ -76,8 +89,10 @@ def main() -> None:
     document = (ROOT / "docs/LED_ANIMATIONS.md").read_text(encoding="utf-8")
 
     total = 0
-    for category in CATEGORIES:
+    for category, fallback in zip(CATEGORIES, parse_android_fallback()):
         names = parse_names(catalog_source, category)
+        if names != fallback:
+            raise AssertionError(f"{category}: firmware and Android fallback names or order differ")
         members = parse_enum_members(header, category)
         documented = parse_documented_names(document, category)
         if len(names) != len(members):
@@ -106,7 +121,7 @@ def main() -> None:
         total += len(names)
         print(f"{category}: {len(names)} animations")
 
-    print(f"LED catalog validated: {total} animations in each of 2 renderer libraries")
+    print(f"LED catalog validated: {total} animations in both renderers, Android and docs")
 
 
 if __name__ == "__main__":

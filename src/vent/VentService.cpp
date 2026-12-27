@@ -57,6 +57,8 @@ void VentService::loop() {
 }
 
 void VentService::applyNow() {
+    // LVGL, the main loop and the OTA worker can all request an immediate update.
+    std::lock_guard<std::mutex> lock(controlMutex_);
     uint8_t targetFan = 0;
     uint8_t targetFlap = 0;
     bool failsafe = false;
@@ -70,7 +72,7 @@ void VentService::applyNow() {
 
     updateState([&](SystemState& system) {
         system.fanPercent = physicalFanPercent;
-        system.flapPercent = servoReady_ ? appliedFlapPercent_ : 0U;
+        system.flapPercent = servoReady_ ? confirmedFlapPercent_ : 0U;
         system.ventFailsafe = failsafe;
         strlcpy(system.ventStatusText, status, sizeof(system.ventStatusText));
     });
@@ -264,8 +266,8 @@ void VentService::computeTargets(uint32_t now, uint8_t& targetFan, uint8_t& targ
         return;
     }
 
-    const bool stale = !telemetryFresh;
-    if (stale || isnan(system.chamberTempC)) {
+    const bool stale = !telemetryFresh || now - system.lastChamberUpdateMs > kChamberMeasurementStaleMs;
+    if (stale || !isfinite(system.chamberTempC)) {
         if (activePrint || printingSeen_ || settings.ventMode == VentMode::CavityTarget) {
             failsafe = true;
             targetFan = settings.failsafeFanPercent;
@@ -314,22 +316,17 @@ uint8_t VentService::applyOutputs(uint8_t fanPercent, uint8_t flapPercent) {
     const AppSettings& settings = settingsService().settings();
 
     const uint16_t pulseUs = servoPulseForPercent(flapPercent);
-    const bool servoChanged = lastServoPulseUs_ == UINT16_MAX ||
-        abs(static_cast<int>(pulseUs) - static_cast<int>(lastServoPulseUs_)) >= 30;
-    if (servoReady_ && servoChanged) {
-        if (mcpwm_comparator_set_compare_value(servoComparator_, pulseUs) == ESP_OK) {
-            lastServoPulseUs_ = pulseUs;
-        }
+    if (servoReady_ && (pulseUs == lastServoPulseUs_ ||
+        mcpwm_comparator_set_compare_value(servoComparator_, pulseUs) == ESP_OK)) {
+        lastServoPulseUs_ = pulseUs;
+        confirmedFlapPercent_ = flapPercent;
     }
 
     uint8_t effectiveFan = fanPercent;
     if (effectiveFan > 0 && effectiveFan < settings.fanMinPercent) effectiveFan = settings.fanMinPercent;
     if (effectiveFan > settings.fanMaxPercent) effectiveFan = settings.fanMaxPercent;
     const uint16_t ticks = static_cast<uint16_t>(effectiveFan * FanPeriodTicks / 100U);
-    const bool fanChanged = lastFanTicks_ == UINT16_MAX ||
-        abs(static_cast<int>(ticks) - static_cast<int>(lastFanTicks_)) >= 12 ||
-        (ticks == 0 && lastFanTicks_ != 0) || (ticks != 0 && lastFanTicks_ == 0);
-    if (fanReady_ && fanChanged) {
+    if (fanReady_ && ticks != lastFanTicks_) {
         if (mcpwm_comparator_set_compare_value(fanComparator_, ticks) == ESP_OK) {
             lastFanTicks_ = ticks;
         }
@@ -343,7 +340,8 @@ uint8_t VentService::applyOutputs(uint8_t fanPercent, uint8_t flapPercent) {
     }
     const bool outputHigh = diyHeaterReady_ && diyHeaterHigh_;
     updateState([outputHigh](SystemState& system) { system.diyHeaterHigh = outputHigh; });
-    return fanReady_ ? effectiveFan : 0U;
+    return fanReady_ && lastFanTicks_ != UINT16_MAX
+        ? static_cast<uint8_t>(lastFanTicks_ * 100U / FanPeriodTicks) : 0U;
 }
 
 uint16_t VentService::servoPulseForPercent(uint8_t flapPercent) const {

@@ -86,7 +86,8 @@ void BootExperience::loop() {
         return;
     }
 
-    if (now - performanceStartMs_ >= FullDurationMs && !audioService().bootAudioActive()) {
+    // A long boot.wav can keep playing; it must not block setup or the network loop.
+    if (now - performanceStartMs_ >= FullDurationMs) {
         complete();
     }
 }

@@ -1405,7 +1405,7 @@ static void renderPrintTarget() {
         (printPreview && gLedPreviewPrintAnimOverride >= 0 && gLedPreviewPrintAnimOverride < PRINT_COUNT)
             ? (PrintAnimation)gLedPreviewPrintAnimOverride
             : rtLed.printAnim;
-    const uint8_t previewRampPct = (uint8_t)min((uint32_t)100, ((uint32_t)(t - gLedAnimPreview.startMs) * 100UL) / 10000UL);
+    const uint8_t previewRampPct = static_cast<uint8_t>(min<uint32_t>(100U, (t - gLedAnimPreview.startMs) / 100U));
     auto printPreviewNeedsProgressRamp = [&]() -> bool {
         switch (effectivePrintAnim) {
             case PRINT_PROGRESS:

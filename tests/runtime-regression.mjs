@@ -16,9 +16,12 @@ function method(file, signature) {
   return source.slice(start, end + 2);
 }
 const settings = stripIncludes(read('src/settings/SettingsService.h').split('class SettingsService')[0]) + '\n}\n';
+const settingsHelpers = read('src/settings/SettingsService.cpp').split('namespace coronet {')[1]
+  .split('static SettingsService gSettingsService;')[0];
 const state = stripIncludes(read('src/core/SystemState.h').split('SystemState& state();')[0]) + '\n}\n';
 const pandaHeader = stripIncludes(read('src/panda/PandaBreathService.h')).replace('private:', 'public:');
 const pandaMethods = [
+  'bool chamberDataFresh(',
   'void PandaBreathService::configureFromSettings()',
   'void PandaBreathService::service()',
   'void PandaBreathService::updateWorkflow(uint32_t now)',
@@ -26,6 +29,12 @@ const pandaMethods = [
   'void PandaBreathService::requestOff()',
   'void PandaBreathService::requestControlledHeat(',
   'void PandaBreathService::requestDry(',
+  'void PandaBreathService::sendDesired(',
+  'bool PandaBreathService::sendSettings(',
+  'bool PandaBreathService::sendOff(',
+  'bool PandaBreathService::canStart(',
+  'bool PandaBreathService::sendHeat(',
+  'bool PandaBreathService::sendDry(',
   'bool PandaBreathService::controlTemperature(',
   'void PandaBreathService::finishOneShotMode(',
   'PandaBreathService::DryProfile PandaBreathService::dryProfile()',
@@ -33,9 +42,12 @@ const pandaMethods = [
   'void PandaBreathService::normalizeHost(',
 ].map(signature => method('src/panda/PandaBreathService.cpp', signature)).join('\n\n');
 const realtime = method('src/printer/PrinterService.cpp', 'void PrinterService::applyRealtimeStatus(');
-const chamberStart = realtime.indexOf('    if (workerChamberObject_[0]) {');
-const chamberEnd = realtime.indexOf('\n    }', chamberStart) + 6;
-if (chamberStart < 0 || chamberEnd < 6) throw Error('Chamber block missing');
+const pollResult = read('src/printer/PrinterService.h').match(/struct PollResult \{[\s\S]+?\n    \};/)[0];
+const ventHeader = stripIncludes(read('src/vent/VentService.h')).replace('private:', 'public:');
+const ventMethods = ['uint8_t clampPercent(', 'bool printingLike(', 'void VentService::applyNow(',
+  'void VentService::computeTargets(', 'uint8_t VentService::applyOutputs(',
+  'uint16_t VentService::servoPulseForPercent(', 'uint8_t VentService::smoothStep(']
+  .map(signature => method('src/vent/VentService.cpp', signature)).join('\n\n');
 const printerLoop = method('src/printer/PrinterService.cpp', 'void PrinterService::loop()');
 const ageStart = printerLoop.indexOf('    const uint32_t measurementNow');
 const ageEnd = printerLoop.indexOf('\n    const bool setupDone', ageStart);
@@ -51,11 +63,13 @@ const source = String.raw`
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <ArduinoJson.h>
 using std::min;
+using std::max;
 using std::isnan;
 using std::isfinite;
 uint32_t fakeNow = 3600000U;
@@ -68,17 +82,40 @@ size_t strlcpy(char* dst, const char* src, size_t size) {
 }
 using WStype_t = int;
 using TaskHandle_t = void*;
+class Stream {
+public:
+  int first = 0xe9;
+  uint32_t delayMs = 0, opened = fakeNow;
+  int peek() const { return fakeNow - opened >= delayMs ? first : -1; }
+};
 std::function<void()> socketHook, delayHook;
 int socketLoops = 0, disconnects = 0, desiredSends = 0, connects = 0;
-struct WebSocketsClient { void loop() { ++socketLoops; if (socketHook) socketHook(); } };
+struct WebSocketsClient {
+  std::vector<std::string> log;
+  size_t fail = 0;
+  std::function<void()> duringSend;
+  void loop() { ++socketLoops; if (socketHook) socketHook(); }
+  bool sendTXT(const std::string& msg) {
+    ++desiredSends;
+    log.push_back(msg);
+    if (duringSend) duringSend();
+    return log.size() != fail;
+  }
+  bool sent(const char* item) const {
+    return std::any_of(log.begin(), log.end(), [&](const std::string& s) { return s.find(item) != s.npos; });
+  }
+};
 constexpr int WL_CONNECTED = 1;
 struct { int status() { return WL_CONNECTED; } } WiFi;
 ${stripIncludes(read('src/core/ProductTypes.h'))}
 ${settings}
 ${state}
+${stripIncludes(read('src/led/LedAnimations.h'))}
+${stripIncludes(read('src/led/LedAnimations.cpp'))}
 namespace coronet {
 struct String : std::string {
   using std::string::string;
+  void toCharArray(char* dst, size_t size) const { strlcpy(dst, c_str(), size); }
   void trim() {
     const auto first = find_first_not_of(" \t\r\n");
     if (first == npos) { clear(); return; }
@@ -90,6 +127,38 @@ struct String : std::string {
     for (char& c : *this) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
 };
+struct Preferences {
+  static inline PandaBreathMode mode;
+  static inline uint16_t schema;
+  static inline bool enabled, customCalibration;
+  bool begin(const char*, bool) { return true; }
+  void end() {}
+  String getString(const char*, const char* fallback) { return fallback; }
+  bool getBool(const char* key, bool fallback) {
+    if (!strcmp(key, "diyHeatHi")) return true;
+    return !strcmp(key, "pandaEn") ? enabled : fallback;
+  }
+  uint8_t getUChar(const char* key, uint8_t fallback) {
+    return !strcmp(key, "pandaMode") ? static_cast<uint8_t>(mode) : fallback;
+  }
+  uint16_t getUShort(const char* key, uint16_t fallback) {
+    return !strcmp(key, "schema") ? schema : fallback;
+  }
+  size_t getBytesLength(const char* key) { return !strncmp(key, "ledCal", 6) ? 8 : 0; }
+  void getBytes(const char* key, void* dst, size_t size) {
+    memset(dst, !strcmp(key, "ledCalHue") ? (customCalibration ? 17 : 0) : 100, size);
+  }
+};
+${settingsHelpers}
+struct SettingsService {
+  AppSettings settings_;
+  bool loaded_ = false, saved = false;
+  void load();
+  void resetToDefaults() { settings_ = AppSettings{}; }
+  void ensureApiToken() {}
+  void saveNow() { saved = true; }
+};
+${method('src/settings/SettingsService.cpp', 'void SettingsService::load()')}
 ${method('src/printer/PrinterService.cpp', 'PrinterState normalizePrinterState(')}
 SystemState currentState;
 SystemState stateSnapshot() { return currentState; }
@@ -98,14 +167,36 @@ struct FakeSettings {
   AppSettings value;
   uint32_t rev = 1;
   AppSettings settings() const { return value; }
+  AppSettings snapshot(uint32_t* revision = nullptr) const { if (revision) *revision = rev; return value; }
   uint32_t revision() const { return rev; }
+  bool replaceIfRevision(const AppSettings& next, uint32_t expected) {
+    if (rev != expected) return false;
+    value = next;
+    ++rev;
+    return true;
+  }
   template<class F> void update(F f) { f(value); ++rev; }
   void flush() {}
 } fakeSettings;
 FakeSettings& settingsService() { return fakeSettings; }
 }
 ${pandaHeader}
+using mcpwm_timer_handle_t = void*;
+using mcpwm_oper_handle_t = void*;
+using mcpwm_cmpr_handle_t = void*;
+using mcpwm_gen_handle_t = void*;
+${ventHeader}
+${stripIncludes(read('src/boot/BootExperience.h')).replace('private:', 'public:')}
+${stripIncludes(read('src/core/QuietService.h'))}
+${stripIncludes(read('src/update/OtaService.h')).replace('private:', 'public:')}
 namespace coronet {
+namespace hw { constexpr int ServoPulseMinUs = 500, ServoPulseMaxUs = 2500, DiyChamberHeaterPin = 46; }
+constexpr int LOW = 0, HIGH = 1;
+int heaterSignal = LOW, pwmCalls = 0;
+bool pwmFailure = false;
+void digitalWrite(int, int signal) { heaterSignal = signal; }
+int mcpwm_comparator_set_compare_value(void*, uint16_t) { ++pwmCalls; return pwmFailure ? -1 : 0; }
+constexpr uint32_t kCommandRefreshMs = 15000;
 constexpr uint32_t kTemperatureStaleMs = 10000;
 constexpr uint32_t kWorkflowIntervalMs = 500;
 constexpr float kHeatOnMarginC = 0.6f;
@@ -114,7 +205,6 @@ constexpr float kPreheatReadyMarginC = 0.5f;
 void PandaBreathService::disconnect() { ++disconnects; socketConfigured_ = false; connected_ = false; }
 void PandaBreathService::connectIfNeeded() { ++connects; socketConfigured_ = true; }
 void PandaBreathService::performDiscovery() {}
-void PandaBreathService::sendDesired(bool) { ++desiredSends; }
 ${pandaMethods}
 
 constexpr uint32_t kChamberFilterResetGapMs = 30000;
@@ -127,14 +217,26 @@ struct PrinterService {
 };
 ${method('src/printer/PrinterService.cpp', 'void PrinterService::resetChamberFilter(')}
 ${method('src/printer/PrinterService.cpp', 'float PrinterService::filterChamberTemperature(')}
+${method('src/printer/PrinterService.cpp','uint8_t clampProgress(')}
+${method('src/printer/PrinterService.cpp','uint8_t toolIndexFromObject(')}
+${method('src/printer/PrinterService.cpp','bool parseFilamentColor(')}
 struct DeltaPrinter : PrinterService {
+  ${pollResult}
   char workerChamberObject_[32] = "temperature_sensor chamber";
-  struct { float chamberTempC = 25; uint32_t chamberSampleMs = 123; } workerSnapshot_;
-  void apply(JsonVariantConst status) {
-${realtime.slice(chamberStart,chamberEnd)}
-  }
+  PollResult workerSnapshot_;
+  uint32_t workerStateSequence_ = 0;
+  bool workerSnapshotValid_ = false, realtimeSubscribed_ = true;
+  bool webSocketFullSubscriptionRequested_ = true, realtimeFullTelemetry_ = false;
+  float workerToolTemperatures_[4] = {NAN, NAN, NAN, NAN};
+  char workerToolMaterials_[4][25] = {};
+  uint32_t lastAppliedStateSequence_ = 0;
+  uint8_t consecutiveFailures_ = 0;
+  void applyResult(const PollResult&);
+  void setOffline(const char*, int) { currentState.printerTelemetryValid = false; }
+  void publishRealtimeSnapshot() {}
+  void apply(JsonVariantConst status);
 };
-constexpr uint32_t kChamberMeasurementStaleMs = 65000;
+${realtime.replace('PrinterService::applyRealtimeStatus', 'DeltaPrinter::apply')}
 void expireMeasurement() {
 ${printerLoop.slice(ageStart,ageEnd)}
 }
@@ -174,6 +276,21 @@ struct FakeSD { FakeFile input; FakeFile open(const char*, int) { return input; 
 constexpr int FILE_READ = 0;
 constexpr uint8_t kGuardSilenceBuffers = 2;
 struct FakeSerial { template<class... T> void printf(const char*, T...) {} void println(const char*) {} } Serial;
+constexpr uint8_t kFailuresBeforeOffline = 3;
+${method('src/printer/PrinterService.cpp','bool isNewerSequence(')}
+${method('src/printer/PrinterService.cpp','const char* printerStateName(')}
+${method('src/printer/PrinterService.cpp','void PrinterService::applyResult(').replace('PrinterService::','DeltaPrinter::')}
+${method('src/core/QuietService.cpp','void QuietService::begin(')}
+${method('src/core/QuietService.cpp','void QuietService::loop(')}
+struct TouchAudio {
+  uint32_t observedTouchCount_ = 0, playbackStartedMs_ = 0;
+  bool bootAudioActive_ = false;
+  unsigned stops = 0;
+  void stop() { ++stops; }
+  void processPrinterSoundEvents() {}
+  void loop();
+};
+${method('src/audio/AudioService.cpp','void AudioService::loop()').replace('AudioService::','TouchAudio::')}
 ${method('src/audio/AudioService.cpp', 'uint16_t readLe16(')}
 ${method('src/audio/AudioService.cpp', 'uint32_t readLe32(')}
 struct AudioService {
@@ -284,20 +401,78 @@ PandaBreathService* activePanda = nullptr;
 PandaBreathService& pandaBreathService() { return *activePanda; }
 struct { void cancelPreview() {} } fakeLed;
 auto& ledService() { return fakeLed; }
-struct { void applyNow() {} } fakeVent;
-auto& ventService() { return fakeVent; }
-struct { unsigned releases = 0; bool release() { ++releases; return true; } } fakeAudio;
+VentService fakeVent;
+VentService& ventService() { return fakeVent; }
+enum class AudioDmaProfile { Balanced };
+struct {
+  unsigned releases = 0;
+  bool mounted = true;
+  bool release() { ++releases; currentState.audioReady = false; return true; }
+  bool mountStorage() const { return mounted; }
+  void useDmaProfile(AudioDmaProfile) { currentState.audioReady = true; }
+  bool bootAudioActive() const { return true; }
+  uint32_t playbackStartedMs() const { return 0; }
+} fakeAudio;
 auto& audioService() { return fakeAudio; }
+constexpr uint32_t AudioStartGraceMs = 1200;
+${method('src/boot/BootExperience.cpp','void BootExperience::loop()')}
+${method('src/boot/BootExperience.cpp','void BootExperience::complete()')}
 constexpr int MALLOC_CAP_DMA = 1, MALLOC_CAP_INTERNAL = 2, MALLOC_CAP_8BIT = 4;
 unsigned heap_caps_get_free_size(int) { return 100000; }
 unsigned heap_caps_get_largest_free_block(int) { return 80000; }
-struct OtaService {
-  bool audioWasReady_ = false;
-  OtaState result = OtaState::Idle;
-  void setState(OtaState state, const char*) { result = state; }
-  bool enterMaintenance();
+using BaseType_t = int;
+constexpr int pdPASS = 1, kTaskStackBytes = 8192;
+bool taskAllocationOk = false;
+int xTaskCreatePinnedToCore(void(*)(void*), const char*, int, void*, int, void*, int) {
+  return taskAllocationOk ? pdPASS : 0;
+}
+void OtaService::taskEntry(void*) {}
+void OtaService::setState(OtaState state, const char*, uint8_t) { currentState.otaState = state; }
+${read('src/update/OtaService.cpp').match(/constexpr uint32_t kMinimumImageBytes = .*?;/)[0]}
+struct File : Stream {
+  size_t bytes = kMinimumImageBytes;
+  explicit operator bool() const { return bytes != 0; }
+  size_t size() const { return bytes; }
+  void close() {}
 };
+struct RecoveryCard {
+  File image;
+  bool archived = false;
+  File open(const char* path, int) { assert(!strcmp(path,"/firmware.bin")); return image; }
+  void remove(const char* path) { assert(!strcmp(path,"/firmware.applied")); }
+  bool rename(const char* from, const char* to) {
+    assert(!strcmp(from,"/firmware.bin") && !strcmp(to,"/firmware.applied"));
+    archived = true;
+    return true;
+  }
+} recoveryCard;
+struct FakeUpdate {
+  bool accept = true, fullWrite = true, verify = true;
+  bool running = false, began = false, ended = false, aborted = false;
+  bool begin(size_t size) {
+    assert(currentState.maintenanceMode && size == recoveryCard.image.size());
+    began = true;
+    running = accept;
+    return accept;
+  }
+  void onProgress(void (*callback)(size_t,size_t)) { callback(1,2); }
+  size_t writeStream(File& image) { assert(running); return image.size() - (fullWrite ? 0 : 1); }
+  bool end() { ended = true; running = !verify; return verify; }
+  bool isRunning() const { return running; }
+  bool isFinished() const { return ended && verify; }
+  void abort() { aborted = true; running = false; }
+  const char* errorString() const { return "test error"; }
+} Update;
+${method('src/update/OtaService.cpp','bool OtaService::startRequest(')}
+${read('src/update/OtaService.cpp').match(/struct SemanticVersion \{[\s\S]+?\n\};/)[0]}
+${method('src/update/OtaService.cpp','bool parseVersion(')}
+${method('src/update/OtaService.cpp','int comparePrerelease(')}
+${method('src/update/OtaService.cpp','int compareVersions(')}
 ${method('src/update/OtaService.cpp', 'bool OtaService::enterMaintenance()')}
+${method('src/update/OtaService.cpp', 'void OtaService::leaveMaintenance()')}
+${method('src/update/OtaService.cpp', 'bool OtaService::validateImageHeader(')}
+${method('src/update/OtaService.cpp', 'bool OtaService::installFromSd()').replaceAll('SD_MMC','recoveryCard')}
+${ventMethods}
 }
 
 int main() {
@@ -316,18 +491,47 @@ int main() {
   std::cout << "PASS: cancelled jobs are Idle, faults remain Error and next print is Printing\n";
   using namespace coronet;
   int passed = 1;
+  for (auto mode : {PandaBreathMode::Off, PandaBreathMode::Automatic, PandaBreathMode::ForcedOn,
+                    PandaBreathMode::PreheatHold, PandaBreathMode::Tempering, PandaBreathMode::FilamentDrying}) {
+    for (uint16_t schema : {8,9}) for (bool enabled : {false,true}) for (bool custom : {false,true}) {
+      Preferences::schema = schema;
+      Preferences::mode = mode;
+      Preferences::enabled = enabled;
+      Preferences::customCalibration = custom;
+      SettingsService startup;
+      startup.load();
+      const auto& cfg = startup.settings_;
+      const bool timed = mode == PandaBreathMode::PreheatHold || mode == PandaBreathMode::Tempering ||
+                         mode == PandaBreathMode::FilamentDrying;
+      assert(startup.loaded_ && startup.saved == (schema == 8) && cfg.schemaVersion == 9);
+      assert(!cfg.diyHeaterOutputHigh && cfg.pandaEnabled == enabled);
+      assert(cfg.pandaMode == (timed && enabled ? PandaBreathMode::Off : mode));
+      for (int i = 0; i < 8; ++i) {
+        const bool migrateDefaults = schema == 8 && !custom;
+        assert(cfg.ledCalibrationHue[i] == (migrateDefaults ? DefaultLedCalibrationHue[i] : custom ? 17 : 0));
+        assert(cfg.ledCalibrationSaturation[i] == (migrateDefaults ? 115 : 100));
+      }
+    }
+  }
+  std::cout << "PASS: reboot cancels manual and timed heat while preserving persistent modes and custom calibration\n";
+  ++passed;
   // Finish a normal preheat first, then enable manual tempering at 1h uptime.
   PandaBreathService panda;
   fakeSettings.value.pandaEnabled = true;
   fakeSettings.value.pandaMode = PandaBreathMode::PreheatHold;
   panda.configureFromSettings();
+  panda.connected_ = true;
   panda.finishOneShotMode(PandaWorkflowPhase::Complete, "Preheat hold complete");
+  panda.sendDesired();
+  assert(!fakeSettings.value.pandaEnabled);
+  panda.connected_ = false;
   panda.configureFromSettings();
   fakeSettings.value.pandaMode = PandaBreathMode::Tempering;
   fakeSettings.value.pandaEnabled = true;
   panda.configureFromSettings();
   currentState.printerConnected = currentState.printerTelemetryValid = true;
   currentState.lastPrinterUpdateMs = fakeNow;
+  currentState.lastChamberUpdateMs = fakeNow;
   currentState.printerState = PrinterState::Idle;
   currentState.chamberTempC = 40.0f;
   panda.updateWorkflow(fakeNow);
@@ -337,6 +541,162 @@ int main() {
   assert(panda.temperingInitialized_ && panda.phaseStartedMs_ == fakeNow);
   assert(currentState.pandaPhase == PandaWorkflowPhase::Tempering);
   std::cout << "PASS: manual tempering starts a fresh timer after Complete\n";
+  ++passed;
+  const uint32_t timerStart = fakeNow;
+  fakeNow += 11000;
+  panda.updateWorkflow(fakeNow);
+  assert(!panda.desiredOn_ && currentState.pandaPhase == PandaWorkflowPhase::Fault);
+  currentState.lastPrinterUpdateMs = fakeNow;
+  panda.updateWorkflow(fakeNow);
+  assert(panda.phaseStartedMs_ == timerStart && currentState.pandaPhase == PandaWorkflowPhase::Tempering);
+  currentState.lastChamberUpdateMs = fakeNow - kChamberMeasurementStaleMs - 1;
+  panda.updateWorkflow(fakeNow);
+  assert(!panda.desiredOn_ && currentState.pandaPhase == PandaWorkflowPhase::Fault);
+  std::cout << "PASS: telemetry interruptions cannot restart the ramp or reuse expired chamber data\n";
+  ++passed;
+
+  for (auto finalState : {PrinterState::Idle, PrinterState::Complete}) {
+    PandaBreathService control;
+    fakeSettings.value.pandaEnabled = true;
+    fakeSettings.value.pandaMode = PandaBreathMode::Automatic;
+    fakeSettings.value.pandaTemperingAfterPrint = true;
+    control.configureFromSettings();
+    currentState.lastChamberUpdateMs = fakeNow;
+    currentState.printerState = PrinterState::Printing;
+    control.updateWorkflow(fakeNow);
+    currentState.printerState = finalState;
+    control.updateWorkflow(fakeNow);
+    control.connected_ = true;
+    control.sendDesired();
+    assert((currentState.pandaPhase == PandaWorkflowPhase::Tempering) == (finalState == PrinterState::Complete));
+    if (finalState == PrinterState::Idle) assert(!control.desiredOn_ && !fakeSettings.value.pandaEnabled);
+  }
+  std::cout << "PASS: only a completed print starts automatic tempering, never cancellation\n";
+  ++passed;
+
+  currentState.printerState = PrinterState::Idle;
+  for (bool dry : {false,true}) {
+    for (size_t fail = 1; fail <= (dry ? 6U : 3U); ++fail) {
+      PandaBreathService control;
+      fakeSettings.value.pandaMode = dry ? PandaBreathMode::FilamentDrying : PandaBreathMode::ForcedOn;
+      fakeSettings.value.pandaTargetTempC = 50;
+      control.configureFromSettings();
+      control.connected_ = true;
+      control.updateWorkflow(fakeNow);
+      control.socket_.fail = fail;
+      control.sendDesired();
+      assert(!control.socket_.sent(R"("work_on":true)") && control.socket_.sent(R"("work_on":false)"));
+      assert(control.commandFailed_ && control.socket_.log.size() == fail + 2);
+      control.sendDesired();
+      assert(control.socket_.log.size() == fail + 2);
+      control.socket_.log.clear();
+      control.socket_.fail = 0;
+      control.socket_.duringSend = [] { ++fakeSettings.rev; };
+      control.sendDesired(true);
+      assert(!control.socket_.sent(R"("work_on":true)"));
+    }
+  }
+  std::cout << "PASS: incomplete or superseded Panda commands stop, back off and never switch on\n";
+  ++passed;
+
+  PandaBreathService interrupted;
+  fakeSettings.value.pandaMode = PandaBreathMode::ForcedOn;
+  interrupted.configureFromSettings();
+  interrupted.connected_ = true;
+  interrupted.updateWorkflow(fakeNow);
+  interrupted.socket_.duringSend = [] { currentState.printerConnected = false; };
+  interrupted.sendDesired();
+  assert(interrupted.socket_.sent(R"("target_temp":50)") && interrupted.socket_.sent(R"("work_on":false)"));
+  assert(!interrupted.socket_.sent(R"("work_on":true)"));
+  currentState.printerConnected = true;
+  std::cout << "PASS: loss of telemetry during Panda setup prevents heat activation\n";
+  ++passed;
+
+  PandaBreathService dryer;
+  fakeSettings.value.pandaMode = PandaBreathMode::FilamentDrying;
+  fakeNow = UINT32_MAX - 1000;
+  fakeSettings.value.pandaDryHours = 2;
+  dryer.configureFromSettings();
+  dryer.connected_ = true;
+  dryer.updateWorkflow(fakeNow);
+  dryer.sendDesired();
+  assert(dryer.socket_.sent(R"("custom_timer":2)") && dryer.socket_.sent(R"("work_on":true)"));
+  dryer.socket_.log.clear();
+  fakeNow += 3600000U;
+  ++fakeSettings.rev;
+  dryer.configureFromSettings();
+  dryer.updateWorkflow(fakeNow);
+  dryer.sendDesired();
+  assert(dryer.socket_.log.empty());
+  dryer.commandDirty_ = true;
+  dryer.sendDesired();
+  assert(dryer.socket_.sent(R"("custom_timer":1)"));
+  fakeNow += 3600000U;
+  dryer.updateWorkflow(fakeNow);
+  dryer.sendDesired();
+  assert(!fakeSettings.value.pandaEnabled && !dryer.desiredOn_ && dryer.socket_.sent(R"("work_on":false)"));
+  std::cout << "PASS: finite drying survives millis wrap, unrelated edits and reconnects\n";
+  ++passed;
+
+  PandaBreathService pending;
+  fakeSettings.value.pandaEnabled = true;
+  strlcpy(fakeSettings.value.pandaHost,"test-panda",sizeof(fakeSettings.value.pandaHost));
+  pending.configureFromSettings();
+  pending.connected_ = true;
+  pending.service();
+  assert(pending.socket_.sent(R"("work_on":true)"));
+  pending.socket_.log.clear();
+  pending.connected_ = false;
+  fakeNow += 7200000U;
+  pending.service();
+  assert(fakeSettings.value.pandaEnabled && pending.oneShotComplete_ && !pending.desiredOn_);
+  pending.connected_ = true;
+  pending.socket_.fail = 2;
+  pending.service();
+  assert(fakeSettings.value.pandaEnabled && pending.commandFailed_ && pending.socket_.log.size() == 2);
+  pending.socket_.fail = 0;
+  fakeNow += kWorkflowIntervalMs;
+  pending.service();
+  assert(!fakeSettings.value.pandaEnabled && pending.socket_.log.size() == 4);
+  assert(!pending.socket_.sent(R"("work_on":true)") && pending.socket_.sent(R"("work_on":false)"));
+  pending.socket_.log.clear();
+  fakeSettings.update([](AppSettings& current) { current.pandaEnabled = true; });
+  pending.service();
+  assert(!pending.oneShotComplete_ && pending.dryingStartedMs_ == fakeNow);
+  assert(pending.socket_.sent(R"("work_on":true)"));
+  fakeNow += 7200000U;
+  pending.socket_.duringSend = [] {
+    fakeSettings.update([](AppSettings& current) { current.pandaMode = PandaBreathMode::Automatic; });
+  };
+  pending.service();
+  assert(fakeSettings.value.pandaEnabled && fakeSettings.value.pandaMode == PandaBreathMode::Automatic);
+  pending.socket_.duringSend = nullptr;
+  pending.service();
+  assert(!pending.oneShotComplete_ && !pending.desiredOn_);
+  std::cout << "PASS: offline cycle end and partial STOP reconnect only to finish switching off\n";
+  ++passed;
+
+  VentService vent;
+  vent.fanReady_ = vent.servoReady_ = vent.diyHeaterReady_ = vent.diyHeaterArmed_ = true;
+  fakeSettings.value.fanMinPercent = 0;
+  fakeSettings.value.fanMaxPercent = 100;
+  fakeSettings.value.servoClosedUs = 1000;
+  fakeSettings.value.servoOpenUs = 2000;
+  assert(vent.applyOutputs(99,99) == 99);
+  pwmFailure = true;
+  assert(vent.applyOutputs(100,100) == 99 && vent.confirmedFlapPercent_ == 99);
+  pwmFailure = false;
+  assert(vent.applyOutputs(100,100) == 100 && vent.lastServoPulseUs_ == 2000);
+  assert(vent.confirmedFlapPercent_ == 100 && vent.lastFanTicks_ == 400);
+  const int pwmBefore = pwmCalls;
+  fakeSettings.value.diyHeaterOutputHigh = true;
+  vent.applyOutputs(100,100);
+  assert(pwmBefore == pwmCalls && heaterSignal == HIGH);
+  currentState.maintenanceMode = true;
+  vent.applyOutputs(100,100);
+  assert(heaterSignal == LOW);
+  fakeSettings.value.diyHeaterOutputHigh = false;
+  std::cout << "PASS: last PWM step, retry after failed write, no redundant writes and maintenance LOW\n";
   ++passed;
 
   // A reconnect baseline may report Error without creating a new event.
@@ -349,6 +709,50 @@ int main() {
   const bool trapped = display.screenSaverActive_ && display.wakeCalls == 0;
   assert(!trapped && display.wakeCalls == 1);
   std::cout << "PASS: Error cannot trap a wake touch\n";
+  ++passed;
+  currentState.printerState = PrinterState::Idle;
+  display.screenSaverActive_ = true;
+  display.screenSaverActivityMark_ = currentState.lastTouchMs;
+  fakeSettings.value.screenSaverMode = ScreenSaverMode::Disabled;
+  display.updateScreenSaver(fakeNow);
+  assert(!display.screenSaverActive_);
+  fakeSettings.value.screenSaverMode = ScreenSaverMode::Clock;
+  currentState.lastTouchMs = fakeNow;
+  display.updateScreenSaver(fakeNow-1);
+  assert(!display.screenSaverActive_);
+  std::cout << "PASS: remote disable wakes the saver; concurrent touch cannot cause false inactivity\n";
+  ++passed;
+
+  currentState.audioPlaying = true;
+  TouchAudio touchAudio;
+  touchAudio.playbackStartedMs_ = UINT32_MAX-40;
+  currentState.lastTouchMs = 50;
+  touchAudio.loop();
+  assert(touchAudio.stops == 0);
+  ++currentState.touchCount;
+  touchAudio.loop(); touchAudio.loop();
+  assert(touchAudio.stops == 1);
+  BootExperience boot;
+  boot.mode_ = BootExperienceMode::Full;
+  boot.active_ = boot.systemReady_ = boot.performanceStarted_ = true;
+  boot.performanceStartMs_ = fakeNow - BootExperience::FullDurationMs;
+  boot.loop();
+  assert(!boot.active() && fakeAudio.bootAudioActive());
+  std::cout << "PASS: only a physical press silences audio, long boot WAV cannot block startup\n";
+  ++passed;
+
+  QuietService quiet;
+  fakeSettings.value.quietTarget = QuietTarget::SoundAndLeds;
+  fakeSettings.value.quietDurationMinutes = 1;
+  fakeNow = UINT32_MAX - 100;
+  quiet.begin();
+  fakeNow += 59999; quiet.loop(); assert(currentState.quietActive);
+  fakeNow += 1; quiet.loop(); assert(!currentState.quietActive);
+  fakeSettings.value.quietDurationMinutes = 0;
+  fakeSettings.value.quietTarget = QuietTarget::SoundAndLeds;
+  quiet.loop(); fakeNow += 86400000; quiet.loop(); assert(currentState.quietActive);
+  fakeNow = 3600000;
+  std::cout << "PASS: timed and unlimited quiet mode across millis wrap\n";
   ++passed;
 
   // The chunk length overflows uint32_t: offset 20 + 0xfffffff8 returns to 12.
@@ -419,6 +823,8 @@ int main() {
   ++passed;
 
   DeltaPrinter delta;
+  delta.workerSnapshot_.chamberTempC = 25;
+  delta.workerSnapshot_.chamberSampleMs = 123;
   JsonDocument packet;
   deserializeJson(packet, R"({"temperature_sensor chamber":{"target":40}})");
   delta.apply(packet.as<JsonVariantConst>());
@@ -430,6 +836,43 @@ int main() {
   delta.apply(packet.as<JsonVariantConst>());
   assert(delta.workerSnapshot_.chamberTempC == 30 && delta.workerSnapshot_.chamberSampleMs == fakeNow);
   std::cout << "PASS: actual WS chamber handling distinguishes omitted/null/fresh readings\n";
+  ++passed;
+  deserializeJson(packet, R"({"print_stats":{"state":"error"}})");
+  delta.apply(packet.as<JsonVariantConst>());
+  assert(delta.workerSnapshotValid_ && delta.workerSnapshot_.printerState == uint8_t(PrinterState::Error));
+  deserializeJson(packet, R"({"print_stats":{"state":"printing","filename":"next.gcode"}})");
+  delta.apply(packet.as<JsonVariantConst>());
+  assert(delta.workerSnapshot_.printerState == uint8_t(PrinterState::Printing));
+  assert(delta.workerSnapshot_.stateSequence == 2 && !strcmp(delta.workerSnapshot_.filename,"next.gcode"));
+  std::cout << "PASS: WS Error -> Printing and filename without waiting for HTTP\n";
+  ++passed;
+  deserializeJson(packet, R"({"extruder":{"temperature":230},"heater_bed":{"temperature":60},"print_task_config":{"filament_color_rgba":["#FF0000FF","#ABCDEF"],"filament_type":["PLA","ABS"]}})");
+  delta.apply(packet.as<JsonVariantConst>());
+  assert(delta.workerSnapshot_.filamentColorMask == 3 && delta.workerSnapshot_.filamentColorRgb == 0xFF0000);
+  deserializeJson(packet, R"({"toolhead":{"extruder":"extruder1"}})");
+  delta.apply(packet.as<JsonVariantConst>());
+  assert(delta.workerSnapshot_.filamentColorRgb == 0xABCDEF && !strcmp(delta.workerSnapshot_.material,"ABS"));
+  assert(delta.workerSnapshot_.bedTempC == 60 && delta.workerSnapshot_.toolTemperaturesC[0] == 230);
+  deserializeJson(packet, R"({"extruder":{"temperature":null},"heater_bed":null,"print_task_config":{"filament_color_rgba":["#FF0000"],"filament_type":[]}})");
+  delta.apply(packet.as<JsonVariantConst>());
+  assert(delta.workerSnapshot_.filamentColorMask == 1 && delta.workerSnapshot_.filamentColorRgb == 0xFFFFFF);
+  assert(!strcmp(delta.workerSnapshot_.material,"-") && isnan(delta.workerSnapshot_.bedTempC));
+  assert(isnan(delta.workerSnapshot_.toolTemperaturesC[0]));
+  std::cout << "PASS: WS tool change, replaced spool lists and explicit null temperatures\n";
+  ++passed;
+  currentState = SystemState{};
+  auto result = delta.workerSnapshot_;
+  result.ok = true;
+  result.sampleMs = fakeNow - 12000;
+  delta.applyResult(result);
+  assert(currentState.lastPrinterUpdateMs == result.sampleMs);
+  result.ok = false;
+  delta.applyResult(result);
+  assert(currentState.printerTelemetryValid && currentState.lastPrinterUpdateMs == result.sampleMs);
+  result.disconnected = true;
+  delta.applyResult(result);
+  assert(!currentState.printerTelemetryValid);
+  std::cout << "PASS: delayed samples retain acquisition time and disconnect invalidates immediately\n";
   ++passed;
   currentState.chamberTempC = 30; currentState.lastChamberUpdateMs = fakeNow;
   fakeNow += 64000; expireMeasurement(); assert(currentState.chamberTempC == 30);
@@ -471,9 +914,21 @@ int main() {
   panda.resourcesReleased_.store(false);
   currentState = SystemState{};
   OtaService ota;
+  assert(compareVersions("v1.0.0","1.0.0") == 0 && compareVersions("1.0.0","1.0.0-audit") == 1);
+  assert(compareVersions("0.9.9","1.0.0") == -1 && compareVersions("invalid","1.0.0") == INT8_MIN);
+  assert(!ota.startRequest(OtaService::Request::Check));
+  taskAllocationOk = true;
+  assert(ota.startRequest(OtaService::Request::Check));
+  assert(!ota.startRequest(OtaService::Request::Install));
+  ota.pendingRequest_ = OtaService::Request::None;
+  ota.appPendingValidation_ = true;
+  assert(!ota.startRequest(OtaService::Request::SdRecovery));
+  ota.appPendingValidation_ = false;
+  std::cout << "PASS: OTA versions, allocation retry, concurrent request and pending-validation guards\n";
+  ++passed;
   uint32_t startWait = fakeNow;
   assert(!ota.enterMaintenance());
-  assert(ota.result == OtaState::Failed && !currentState.maintenanceMode && fakeAudio.releases == 0);
+  assert(currentState.otaState == OtaState::Failed && !currentState.maintenanceMode && fakeAudio.releases == 0);
   assert(fakeNow - startWait == 8000);
   panda.resourcesReleased_.store(false);
   delayHook = [&] { panda.service(); };
@@ -482,8 +937,48 @@ int main() {
   delayHook = nullptr;
   std::cout << "PASS: OTA refuses missing Panda ack and proceeds only after worker quiescence\n";
   ++passed;
+  for (int failure = 0; failure <= 7; ++failure) {
+    currentState = SystemState{};
+    currentState.audioReady = true;
+    recoveryCard = RecoveryCard{};
+    Update = FakeUpdate{};
+    fakeAudio.mounted = failure != 0;
+    if (failure == 1) recoveryCard.image.bytes = 0;
+    if (failure == 2) recoveryCard.image.bytes = kMinimumImageBytes - 1;
+    if (failure == 3) recoveryCard.image.first = 0;
+    if (failure == 4) Update.accept = false;
+    if (failure == 5) Update.fullWrite = false;
+    if (failure == 6) Update.verify = false;
+    const bool success = failure == 7;
+    assert(ota.installFromSd() == success);
+    assert(!Update.running && Update.began == (failure >= 4) && Update.ended == (failure >= 6));
+    assert(Update.aborted == (failure == 5 || failure == 6));
+    assert(recoveryCard.archived == success && currentState.maintenanceMode == success);
+    assert(success || (currentState.audioReady && currentState.otaState == OtaState::Failed));
+  }
+  std::cout << "PASS: SD recovery rejects missing or partial images, restores audio and permits retry\n";
+  ++passed;
+  Stream delayed;
+  delayed.delayMs = 200;
+  assert(ota.validateImageHeader(delayed, kMinimumImageBytes));
+  assert(delayed.peek() == 0xe9);
+  delayed.opened = fakeNow;
+  delayed.delayMs = 60000;
+  assert(!ota.validateImageHeader(delayed, kMinimumImageBytes) && fakeNow - delayed.opened <= 10000);
+  std::cout << "PASS: delayed image header is accepted without consuming it; empty stream times out\n";
+  ++passed;
+  assert(compareVersions("v1.0.0", "1.0.1-test.1") < 0);
+  assert(compareVersions("1.0.1", "1.0.1-test.1") > 0);
+  assert(compareVersions("1.0.1-test.10", "1.0.1-test.2") > 0);
+  assert(compareVersions("1.0.1-test.2", "1.0.1-test.10") < 0);
+  assert(compareVersions("1.0.1-test", "1.0.1-test.1") < 0);
+  assert(compareVersions("1.0.1-test.9", "1.0.1-test.alpha") < 0);
+  assert(compareVersions("1.0.1-beta", "1.0.1-alpha") > 0);
+  assert(compareVersions("1.0.1-test.1+build", "1.0.1-test.1") == 0);
+  std::cout << "PASS: test builds sort between the previous and upcoming releases and use numeric order\n";
+  ++passed;
   std::cout << "Host structure sizes: AppSettings=" << sizeof(AppSettings) << ", SystemState=" << sizeof(SystemState) << '\n';
-  return passed == 13 ? 0 : 1;
+  return passed == 31 ? 0 : 1;
 }
 `;
 const output = path.join(root, '.pio/host-tests');

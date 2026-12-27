@@ -135,13 +135,21 @@ void SettingsService::load() {
     settings_.servoClosedUs = prefs.getUShort("srvClosed", settings_.servoClosedUs);
     settings_.servoOpenUs = prefs.getUShort("srvOpen", settings_.servoOpenUs);
     settings_.servoReverse = prefs.getBool("srvRev", settings_.servoReverse);
-    settings_.diyHeaterOutputHigh = prefs.getBool("diyHeatHi", settings_.diyHeaterOutputHigh);
+    // A manual output command is not a startup preference.
+    settings_.diyHeaterOutputHigh = false;
 
     String pandaHost = prefs.getString("pandaHost", "");
     pandaHost.toCharArray(settings_.pandaHost, sizeof(settings_.pandaHost));
     settings_.pandaEnabled = prefs.getBool("pandaEn", settings_.pandaEnabled);
     settings_.pandaMode = static_cast<PandaBreathMode>(
         prefs.getUChar("pandaMode", static_cast<uint8_t>(settings_.pandaMode)));
+    // One-shot timers use uptime. A reboot cannot recover their remaining time.
+    if (settings_.pandaEnabled && (settings_.pandaMode == PandaBreathMode::PreheatHold ||
+        settings_.pandaMode == PandaBreathMode::Tempering ||
+        settings_.pandaMode == PandaBreathMode::FilamentDrying)) {
+        // Keep the connection enabled so the worker can still request OFF.
+        settings_.pandaMode = PandaBreathMode::Off;
+    }
     settings_.pandaTargetTempC = prefs.getUChar("pandaTgt", settings_.pandaTargetTempC);
     settings_.pandaPrintTargetTempC = prefs.getUChar("pandaPrint", settings_.pandaPrintTargetTempC);
     settings_.pandaDryPreset = static_cast<PandaDryPreset>(
@@ -429,7 +437,7 @@ void SettingsService::saveNow() {
         write(nvs_set_u16(handle, "srvClosed", stored.servoClosedUs));
         write(nvs_set_u16(handle, "srvOpen", stored.servoOpenUs));
         write(nvs_set_u8(handle, "srvRev", stored.servoReverse ? 1U : 0U));
-        write(nvs_set_u8(handle, "diyHeatHi", stored.diyHeaterOutputHigh ? 1U : 0U));
+        write(nvs_set_u8(handle, "diyHeatHi", 0U));
 
         write(nvs_set_str(handle, "pandaHost", stored.pandaHost));
         write(nvs_set_u8(handle, "pandaEn", stored.pandaEnabled ? 1U : 0U));

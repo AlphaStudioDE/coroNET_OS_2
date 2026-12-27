@@ -75,7 +75,7 @@ Use the included `FLASH_TOOL_INSTRUCTIONS.txt`. Do not select the merged image a
 To create a package from a tested local build:
 
 ```powershell
-$env:CORONET_FIRMWARE_VERSION = "0.7.0"
+$env:CORONET_FIRMWARE_VERSION = "1.0.1"
 pio run
 python scripts/validate_release_artifacts.py .pio/build/coronet_os2 $env:CORONET_FIRMWARE_VERSION
 python scripts/prepare_flash_tool_package.py .pio/build/coronet_os2 $env:CORONET_FIRMWARE_VERSION
@@ -97,9 +97,16 @@ The updater:
 - restarts into the new slot and marks it valid only after a 30-second hardware startup validation window;
 - lets the ESP32 bootloader roll back when the updated application cannot complete validation.
 
-`INSTALL` accepts a newer release. `REINSTALL` intentionally permits the same published version. OTA cannot change the partition table, bootloader, or flash layout.
+`INSTALL` accepts a newer release. `REINSTALL` intentionally permits the same published version. Both fetch the latest public GitHub release. The browser and Android companion cannot supply a local file or select a prerelease. OTA cannot change the partition table, bootloader, or flash layout.
 
-For offline recovery, place the release application image on the SD card as `/firmware.bin` and use **SD RECOVERY**. After a successful installation it is renamed to `/firmware.applied` so the device cannot reinstall it repeatedly.
+## Offline SD Recovery
+
+Use this route only on a device with the matching OS 2 partition layout.
+
+1. Use **only** the release application `coronet_os2.bin` or the validated build output `.pio/build/coronet_os2/firmware.bin`. Never use a merged factory image, bootloader, ZIP or partition table.
+2. With the printer idle, heating off and the controller powered down, place the file at the root of the microSD card as `firmware.bin`. Keep the audio files. Reinsert the card and power up.
+3. Choose **SET > Firmware update > SD RECOVERY**. The SD control in the web UI also reads the card already in the controller. It does not upload a file from the computer.
+4. Keep power connected through restart and the 30-second startup validation window. Confirm the installed version on the device. Successful installation normally archives the input as `/firmware.applied`. If the version is unchanged after restart, check the status before trying again.
 
 ## Creating A Release
 

@@ -150,8 +150,11 @@ void AudioService::begin() {
 
 void AudioService::loop() {
     const SystemState system = stateSnapshot();
-    if (system.audioPlaying && !bootAudioActive_ && system.lastTouchMs > playbackStartedMs_) {
-        stop();
+    // Error wakeups also reset the screen timeout, but only a real press silences audio.
+    if (system.touchCount != observedTouchCount_) {
+        observedTouchCount_ = system.touchCount;
+        if (system.audioPlaying && !bootAudioActive_ &&
+            static_cast<int32_t>(system.lastTouchMs - playbackStartedMs_) > 0) stop();
     }
     processPrinterSoundEvents();
 }
@@ -870,6 +873,7 @@ void AudioService::taskLoop() {
         });
         bool naturalEnd = false;
         do {
+            naturalEnd = false;
             if (!openWav(path, sequence)) {
                 Serial.printf("[audio] WAV could not be opened: %s\n", path);
                 updateState([&path](SystemState& system) {

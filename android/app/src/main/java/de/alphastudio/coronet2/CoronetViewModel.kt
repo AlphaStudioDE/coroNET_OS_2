@@ -72,7 +72,12 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
     private var soundLibraryRequestJob: Job? = null
     private var soundSelectionJob: Job? = null
     private var temperatureHistoryPersistJob: Job? = null
+    private val deviceCommands = CoroutineScope(
+        viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]),
+    )
+    private var previewCommand: Job? = null
     private val settingsMutationMutex = Mutex()
+    private val audioCommandMutex = Mutex()
     private val soundLibraryMutex = Mutex()
     private val temperatureHistoryStorageMutex = Mutex()
     private val settingsMutationRevision = AtomicLong(0)
@@ -118,7 +123,7 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
         scanJob?.cancel()
         ble.stopScan()
         _scanning.value = false
-        val existing = _devices.value.indexOfFirst { it.id == device.id || it.address == device.address }
+        val existing = _devices.value.indexOfFirst { it.matches(device) }
         if (existing >= 0) {
             val saved = _devices.value[existing]
             val selected = saved.copy(
@@ -132,6 +137,7 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        deviceCommands.coroutineContext.cancelChildren()
         pollingJob?.cancel(); bleSettingsRefreshJob?.cancel(); ledCatalogJob?.cancel(); pairingChallengeJob?.cancel()
         soundLibraryRequestJob?.cancel(); soundSelectionJob?.cancel(); ble.disconnect()
         settingsMutationRevision.incrementAndGet()
@@ -154,6 +160,7 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
 
     fun select(id: String?) {
         persistTemperatureHistory(force = true)
+        deviceCommands.coroutineContext.cancelChildren()
         _selectedId.value = id
         scanJob?.cancel(); ble.stopScan(); _scanning.value = false
         pollingJob?.cancel(); bleSettingsRefreshJob?.cancel(); ledCatalogJob?.cancel(); ledCatalogJob = null; pairingChallengeJob?.cancel()
@@ -174,18 +181,19 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
         if (device == null) return
         if (device.address.isNotBlank()) ble.connect(device)
         if (device.token.isNotBlank()) {
-            pollingJob = viewModelScope.launch(Dispatchers.IO) {
+            pollingJob = viewModelScope.launch {
                 var settingsCountdown = 0
                 while (isActive) {
                     val currentDevice = _devices.value.firstOrNull { it.id == device.id } ?: device
-                    val wifiSnapshot = wifi.fetch(currentDevice)
+                    val wifiSnapshot = withContext(Dispatchers.IO) { wifi.fetch(currentDevice) }
+                    if (_selectedId.value != device.id) break
                     val reachable = wifiSnapshot.connection == ConnectionKind.Wifi
                     wifiReachable.set(reachable)
                     if (reachable || _snapshot.value.connection != ConnectionKind.Ble) {
                         onSnapshot(wifiSnapshot)
                     }
                     if (reachable && settingsCountdown-- <= 0) {
-                        val fetched = wifi.fetchSettings(currentDevice)
+                        val fetched = withContext(Dispatchers.IO) { wifi.fetchSettings(currentDevice) }
                         if (fetched != null && _selectedId.value == device.id) acceptRemoteSettings(fetched)
                         settingsCountdown = 1
                     }
@@ -235,14 +243,16 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
                 rememberPendingSettings(patch, revision)
                 _settings.update { parseSettings(patch, it) }
                 persistCurrentState(true)
-                viewModelScope.launch(Dispatchers.IO) {
+                // Queue on Main in tap order. Only network I/O runs on the pool.
+                deviceCommands.launch {
                     settingsMutationMutex.withLock {
-                        val posted = wifi.post(device, "/api/settings", json)
-                        val confirmed = wifi.fetchSettings(device)
+                        val posted = withContext(Dispatchers.IO) { wifi.post(device, "/api/settings", json) }
+                        val confirmed = withContext(Dispatchers.IO) { wifi.fetchSettings(device) }
                         clearPendingSettings(revision)
                         if (_selectedId.value == device.id && confirmed != null) {
                             acceptRemoteSettings(confirmed)
-                        } else if (!posted && _selectedId.value == device.id) {
+                        }
+                        if (!posted && _selectedId.value == device.id) {
                             _snapshot.update { it.copy(error = "Setting change could not be delivered") }
                         }
                     }
@@ -260,6 +270,8 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
                         delay(500)
                         requestBleSettings()
                     }
+                } else {
+                    _snapshot.update { it.copy(error = "Setting change could not be delivered") }
                 }
             }
             ConnectionKind.Offline -> Unit
@@ -328,8 +340,8 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
         _snapshot.update {
             it.copy(ota = it.ota.copy(state = initialState, progress = 0, status = initialStatus))
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            if (!wifi.post(device, path)) {
+        deviceCommands.launch {
+            if (!withContext(Dispatchers.IO) { wifi.post(device, path) }) {
                 _snapshot.update {
                     it.copy(ota = it.ota.copy(state = 8, progress = 0, status = "Update request failed"))
                 }
@@ -338,6 +350,7 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun previewLed(category: Int, animation: Int, legacy: Boolean) {
+        previewCommand?.cancel()
         val device = _snapshot.value.device ?: return
         val payload = JSONObject()
             .put("category", category.coerceIn(0, 5))
@@ -345,9 +358,11 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
             .put("legacy", legacy)
             .put("durationMs", 10000)
         if (wifiReachable.get() && device.host.isNotBlank() && device.token.isNotBlank()) {
-            viewModelScope.launch(Dispatchers.IO) {
-                if (!wifi.post(device, "/api/led/preview", payload.toString())) {
-                    _snapshot.update { it.copy(error = "LED preview could not be started") }
+            previewCommand = deviceCommands.launch {
+                settingsMutationMutex.withLock {
+                    if (!withContext(Dispatchers.IO) { wifi.post(device, "/api/led/preview", payload.toString()) }) {
+                        _snapshot.update { it.copy(error = "LED preview could not be started") }
+                    }
                 }
             }
         } else if (_snapshot.value.connection == ConnectionKind.Ble) {
@@ -362,11 +377,11 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
         ledPreviewJob?.cancel()
         ledPreviewJob = null
         if (!visible) return
-        ledPreviewJob = viewModelScope.launch(Dispatchers.IO) {
+        ledPreviewJob = viewModelScope.launch {
             while (isActive) {
                 val device = _snapshot.value.device
                 if (device != null && wifiReachable.get() && device.token.isNotBlank()) {
-                    wifi.fetchLedFrame(device)?.let { frame ->
+                    withContext(Dispatchers.IO) { wifi.fetchLedFrame(device) }?.let { frame ->
                         if (_selectedId.value == device.id) _ledFrame.value = frame
                     }
                 } else if (_snapshot.value.connection == ConnectionKind.Ble) {
@@ -381,8 +396,10 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
         val device = _snapshot.value.device ?: return
         val payload = JSONObject().put("active", active).put("color", color.coerceIn(0, 7))
         if (wifiReachable.get() && device.host.isNotBlank() && device.token.isNotBlank()) {
-            viewModelScope.launch(Dispatchers.IO) {
-                wifi.post(device, "/api/led/calibration", payload.toString())
+            deviceCommands.launch {
+                settingsMutationMutex.withLock {
+                    withContext(Dispatchers.IO) { wifi.post(device, "/api/led/calibration", payload.toString()) }
+                }
             }
         } else if (_snapshot.value.connection == ConnectionKind.Ble) {
             payload.put("cmd", "calibrateLed")
@@ -469,8 +486,12 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val device = _snapshot.value.device ?: return
         if (wifiReachable.get() && device.host.isNotBlank() && device.token.isNotBlank()) {
-            viewModelScope.launch(Dispatchers.IO) {
-                if (!wifi.post(device, wifiPath, wifiBody)) _snapshot.update { it.copy(error = failure) }
+            deviceCommands.launch {
+                audioCommandMutex.withLock {
+                    if (!withContext(Dispatchers.IO) { wifi.post(device, wifiPath, wifiBody) }) {
+                        _snapshot.update { it.copy(error = failure) }
+                    }
+                }
             }
         } else if (_snapshot.value.connection == ConnectionKind.Ble) {
             if (!ble.send(bleBody)) _snapshot.update { it.copy(error = failure) }
@@ -498,11 +519,12 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun onFound(device: CoronetDevice) {
-        _discovered.value = (_discovered.value.filterNot { it.address == device.address } + device).sortedBy { it.name }
+        _discovered.value = (_discovered.value.filterNot { it.matches(device) } + device).sortedBy { it.name }
     }
 
     private fun onSnapshot(value: DeviceSnapshot) {
-        if (value.device?.id != _selectedId.value && value.device?.address != _snapshot.value.device?.address) return
+        val incoming = value.device ?: return
+        if (incoming.id != _selectedId.value && _snapshot.value.device?.matches(incoming) != true) return
         if (value.connection == ConnectionKind.Ble && wifiReachable.get()) return
         val current = _snapshot.value
         if (value.connection == ConnectionKind.Offline) {
@@ -694,14 +716,14 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
 
     private fun onPairingChallenge(challenge: PairingChallenge) {
         val current = _snapshot.value.device ?: return
+        deviceCommands.coroutineContext.cancelChildren()
         pairingChallengeJob?.cancel()
         pollingJob?.cancel()
         ledCatalogJob?.cancel()
         ledCatalogJob = null
         wifiReachable.set(false)
         val unpaired = current.copy(id = challenge.deviceId, name = challenge.deviceName, host = "", token = "")
-        _devices.value = _devices.value.filterNot { it.id == current.id || it.address == current.address }
-        store.save(_devices.value)
+        // Keep the saved entry until the user actually completes pairing.
         _selectedId.value = unpaired.id
         _pairingCandidate.value = unpaired
         _snapshot.value = _snapshot.value.copy(device = unpaired, connection = ConnectionKind.Ble)
@@ -722,7 +744,7 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
             token = token,
             host = wifiHost.takeIf(::isValidLocalHost) ?: current.host.ifBlank { hostname },
         )
-        _devices.value = _devices.value.filterNot { it.id == current.id || it.address == current.address } + paired
+        _devices.value = _devices.value.filterNot { it.matches(current) || it.matches(paired) } + paired
         store.save(_devices.value)
         _selectedId.value = id
         _snapshot.value = _snapshot.value.copy(device = paired)
@@ -791,15 +813,16 @@ class CoronetViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun loadLedCatalog(device: CoronetDevice) {
-        ledCatalogJob = viewModelScope.launch(Dispatchers.IO) {
+        ledCatalogJob = viewModelScope.launch {
             val loaded = _ledCatalog.value.toMutableList()
             for (category in loaded.indices) {
                 if (!isActive || _selectedId.value != device.id) return@launch
                 if (loaded[category].isEmpty()) {
-                    wifi.fetchLedCatalog(device, category)?.takeIf(List<String>::isNotEmpty)?.let { names ->
-                        loaded[category] = names
-                        _ledCatalog.value = loaded.toList()
-                    }
+                    withContext(Dispatchers.IO) { wifi.fetchLedCatalog(device, category) }
+                        ?.takeIf(List<String>::isNotEmpty)?.let { names ->
+                            loaded[category] = names
+                            _ledCatalog.value = loaded.toList()
+                        }
                 }
             }
             if (loaded.any(List<String>::isEmpty)) delay(10000)
